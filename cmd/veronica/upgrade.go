@@ -46,7 +46,7 @@ func runUpgrade(cfgPath string, send func(pid int, sig os.Signal) error, out io.
 	}
 	pid, err := readPidFile(pidPath)
 	if err != nil {
-		return fmt.Errorf("%s (%s): %w", upgradeMigrationHint, pidPath, err)
+		return fmt.Errorf("supervisor lock is held but pidfile %s is invalid: %w", pidPath, err)
 	}
 	if err := send(pid, syscall.SIGUSR2); err != nil {
 		return fmt.Errorf("failed to signal supervisor pid %d: %w", pid, err)

@@ -107,6 +107,35 @@ func TestPidLockExclusiveAndReacquirable(t *testing.T) {
 	}
 }
 
+func TestAcquirePidLockRetriesBriefProbeContention(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "veronica.pid")
+	holder, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile failed: %v", err)
+	}
+	fd := int(holder.Fd())
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("holder flock failed: %v", err)
+	}
+	unlocked := make(chan struct{})
+	go func() {
+		defer close(unlocked)
+		timer := time.NewTimer(20 * time.Millisecond)
+		<-timer.C
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = holder.Close()
+	}()
+	lock, err := acquirePidLock(path)
+	if err != nil {
+		t.Fatalf("acquirePidLock during brief probe contention failed: %v", err)
+	}
+	<-unlocked
+	if err := lock.Release(); err != nil {
+		t.Fatalf("Release failed: %v", err)
+	}
+}
+
 func TestPidLockHeldRequiresValidPIDForMessage(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "veronica.pid")
@@ -376,6 +405,216 @@ func TestWaitReadyRejectsExitBeforeReady(t *testing.T) {
 		t.Fatalf("waitReady error = %v, want exited before ready", err)
 	}
 	waitClosedCh(t, proc.exited, 5*time.Second, "worker did not exit")
+}
+
+func TestWaitReadyExitBeforeReadyWithLingeringChildTimesOut(t *testing.T) {
+	t.Parallel()
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	script := writeWorkerScript(t, `sleep 30 &
+printf '%s\n' "$!" > "$(dirname "$4")/child.pid"
+exit 1
+`)
+	proc, err := spawnWorker(cfgPath, script)
+	if err != nil {
+		t.Fatalf("spawnWorker failed: %v", err)
+	}
+	t.Cleanup(func() { _ = proc.signal(os.Kill) })
+
+	start := time.Now()
+	err = waitReady(proc, 100*time.Millisecond, nil)
+	if err == nil || !strings.Contains(err.Error(), "did not become ready within") {
+		t.Fatalf("waitReady error = %v, want readiness timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waitReady took %s with lingering child holding ready pipe", elapsed)
+	}
+	waitClosedCh(t, proc.exited, 5*time.Second, "worker did not exit")
+
+	raw, readErr := os.ReadFile(filepath.Join(cfgDir, "child.pid"))
+	if readErr != nil {
+		t.Fatalf("read lingering child pid: %v", readErr)
+	}
+	childPID, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil {
+		t.Fatalf("parse child pid %q: %v", raw, convErr)
+	}
+	t.Cleanup(func() {
+		_ = proc.signal(os.Kill)
+		waitProcessGone(t, childPID)
+	})
+	if killErr := syscall.Kill(childPID, 0); killErr != nil {
+		t.Fatalf("lingering child %d was not alive: %v", childPID, killErr)
+	}
+}
+
+func TestReadyAfterExitReturnsOnShutdown(t *testing.T) {
+	t.Parallel()
+	w := &workerProc{
+		pid:       100,
+		ready:     make(chan struct{}),
+		readyDone: make(chan struct{}),
+	}
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
+	shutdown := make(chan struct{})
+	close(shutdown)
+	err := readyAfterExit(w, time.Minute, timer.C, shutdown)
+	if !errors.Is(err, errShutdownRequested) {
+		t.Fatalf("readyAfterExit error = %v, want errShutdownRequested", err)
+	}
+}
+
+func TestReadyAfterExitTimesOut(t *testing.T) {
+	t.Parallel()
+	w := &workerProc{
+		pid:       100,
+		ready:     make(chan struct{}),
+		readyDone: make(chan struct{}),
+	}
+	timer := time.NewTimer(20 * time.Millisecond)
+	defer timer.Stop()
+	err := readyAfterExit(w, 20*time.Millisecond, timer.C, nil)
+	if err == nil || !strings.Contains(err.Error(), "did not become ready within") {
+		t.Fatalf("readyAfterExit error = %v, want readiness timeout", err)
+	}
+}
+
+func TestSignalRelayIgnoresSIGUSR2AfterShutdown(t *testing.T) {
+	t.Parallel()
+	relay := &signalRelay{
+		shutdown: make(chan struct{}),
+		upgrade:  make(chan struct{}, 1),
+	}
+	close(relay.shutdown)
+	relay.dispatch(syscall.SIGUSR2)
+	select {
+	case <-relay.upgrade:
+		t.Fatal("SIGUSR2 was queued after shutdown")
+	default:
+	}
+}
+
+func TestLaunchWorkerDoesNotSpawnAfterShutdown(t *testing.T) {
+	t.Parallel()
+	spawned := 0
+	cfg := supervisorConfig{
+		cfgPath:      "/tmp/config.yaml",
+		execPath:     "/bin/veronica",
+		readyTimeout: time.Second,
+		drainTimeout: time.Second,
+		spawn: func(_, _ string) (*workerProc, error) {
+			spawned++
+			return newFakeWorker(100).proc, nil
+		},
+	}
+	shutdown := make(chan struct{})
+	close(shutdown)
+	if _, err := launchWorker(cfg, shutdown); !errors.Is(err, errShutdownRequested) {
+		t.Fatalf("launchWorker error = %v, want errShutdownRequested", err)
+	}
+	if spawned != 0 {
+		t.Fatalf("spawned %d workers after shutdown, want 0", spawned)
+	}
+}
+
+func TestSupervisorLoopBufferedSIGUSR2AfterShutdownDoesNotSpawn(t *testing.T) {
+	t.Parallel()
+	active := newFakeWorker(100)
+	close(active.ready)
+	spawnCount := 0
+	cfg := supervisorConfig{
+		cfgPath:      "/tmp/config.yaml",
+		execPath:     "/bin/veronica",
+		readyTimeout: time.Second,
+		drainTimeout: time.Second,
+		spawn: func(_, _ string) (*workerProc, error) {
+			spawnCount++
+			return active.proc, nil
+		},
+	}
+	signals := make(chan os.Signal, 2)
+	done := make(chan error, 1)
+	go func() { done <- runSupervisorLoop(cfg, signals) }()
+
+	signals <- syscall.SIGTERM
+	signals <- syscall.SIGUSR2
+	select {
+	case sig := <-active.signals:
+		if sig != syscall.SIGTERM {
+			t.Fatalf("active worker signal = %v, want SIGTERM", sig)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("active worker was not signaled on shutdown")
+	}
+	close(active.exited)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runSupervisorLoop returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("supervisor loop did not finish")
+	}
+	if spawnCount != 1 {
+		t.Fatalf("spawn count = %d, want 1", spawnCount)
+	}
+}
+
+func TestSupervisorLoopSIGTERMDuringReadyAfterExitKillsWorker(t *testing.T) {
+	t.Parallel()
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	script := writeWorkerScript(t, `sleep 30 &
+printf '%s\n' "$!" > "$(dirname "$4")/child.pid"
+exit 1
+`)
+	spawned := make(chan *workerProc, 1)
+	cfg := supervisorConfig{
+		cfgPath:      cfgPath,
+		execPath:     script,
+		readyTimeout: time.Minute,
+		drainTimeout: time.Second,
+		spawn: func(cfgPath, execPath string) (*workerProc, error) {
+			proc, err := spawnWorker(cfgPath, execPath)
+			if err != nil {
+				return nil, err
+			}
+			spawned <- proc
+			return proc, nil
+		},
+	}
+	signals := make(chan os.Signal, 2)
+	done := make(chan error, 1)
+	go func() { done <- runSupervisorLoop(cfg, signals) }()
+
+	var proc *workerProc
+	select {
+	case proc = <-spawned:
+	case <-time.After(time.Second):
+		t.Fatal("worker was not spawned")
+	}
+	t.Cleanup(func() { _ = proc.signal(os.Kill) })
+	waitClosedCh(t, proc.exited, 5*time.Second, "worker did not exit")
+
+	signals <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runSupervisorLoop returned %v after SIGTERM during readyAfterExit", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("supervisor loop hung after SIGTERM during readyAfterExit")
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "child.pid"))
+	if err != nil {
+		t.Fatalf("read child pid: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse child pid %q: %v", raw, err)
+	}
+	waitProcessGone(t, childPID)
 }
 
 func TestSpawnWorkerOwnProcessGroupAndGroupKill(t *testing.T) {

@@ -1265,6 +1265,62 @@ func TestMountAllModulesPartialFailure(t *testing.T) {
 	}
 }
 
+func TestMarkReadyFDCloseOnExecKeepsReadyFDWritable(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+	fd := int(w.Fd())
+	t.Setenv(readyFDEnv, strconv.Itoa(fd))
+	clearFDCloseOnExec(t, fd)
+
+	markReadyFDCloseOnExec()
+
+	if !hasFDCloseOnExec(t, fd) {
+		t.Fatalf("ready fd %d does not have FD_CLOEXEC set", fd)
+	}
+	if _, err := w.WriteString("ready\n"); err != nil {
+		t.Fatalf("write ready after close-on-exec: %v", err)
+	}
+	buf := make([]byte, 16)
+	n, err := r.Read(buf)
+	if err != nil {
+		t.Fatalf("Read failed: %v", err)
+	}
+	if string(buf[:n]) != "ready\n" {
+		t.Fatalf("ready payload = %q, want %q", buf[:n], "ready\n")
+	}
+}
+
+func TestMarkReadyFDCloseOnExecIgnoresInvalidEnv(t *testing.T) {
+	for _, raw := range []string{"", "not-a-number", "2"} {
+		t.Setenv(readyFDEnv, raw)
+		markReadyFDCloseOnExec()
+	}
+}
+
+func clearFDCloseOnExec(t *testing.T, fd int) {
+	t.Helper()
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl F_GETFD fd %d: %v", fd, errno)
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, flags&^syscall.FD_CLOEXEC); errno != 0 {
+		t.Fatalf("fcntl F_SETFD fd %d: %v", fd, errno)
+	}
+}
+
+func hasFDCloseOnExec(t *testing.T, fd int) bool {
+	t.Helper()
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl F_GETFD fd %d: %v", fd, errno)
+	}
+	return flags&syscall.FD_CLOEXEC != 0
+}
+
 func TestNotifyReadyWritesToPipe(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {

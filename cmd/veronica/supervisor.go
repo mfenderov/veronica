@@ -17,6 +17,9 @@ import (
 const (
 	pidFileName = "veronica.pid"
 
+	pidLockRetryWindow = 100 * time.Millisecond
+	pidLockRetryDelay  = 5 * time.Millisecond
+
 	supervisorReadyTimeout = 60 * time.Second
 	supervisorDrainTimeout = 15 * time.Second
 	supervisorRestartDelay = time.Second
@@ -71,7 +74,7 @@ func acquirePidLock(path string) (*pidLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open pidfile: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := flockExclusiveRetry(f, pidLockRetryWindow); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, pidLockHeldError(path)
@@ -79,6 +82,24 @@ func acquirePidLock(path string) (*pidLock, error) {
 		return nil, fmt.Errorf("lock pidfile: %w", err)
 	}
 	return &pidLock{file: f, path: path}, nil
+}
+
+// flockExclusiveRetry acquires an exclusive flock, retrying briefly on
+// contention. A concurrent upgrade probe holds a short-lived shared lock; a
+// live supervisor holds the exclusive lock for its lifetime, so a real
+// instance is still reported after the retry window.
+func flockExclusiveRetry(f *os.File, window time.Duration) error {
+	deadline := time.Now().Add(window)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(pidLockRetryDelay)
+	}
 }
 
 func pidLockHeldError(path string) error {
@@ -112,7 +133,9 @@ func (l *pidLock) Release() error {
 }
 
 // pidLockHeld reports whether a live supervisor currently holds the pidfile
-// lock. It opens the existing pidfile without creating it.
+// lock. It opens the existing pidfile without creating it and probes with a
+// shared lock so concurrent probes do not block each other; the supervisor's
+// exclusive lock still conflicts. acquirePidLock retries this brief probe.
 func pidLockHeld(path string) (bool, error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if errors.Is(err, os.ErrNotExist) {
@@ -122,7 +145,7 @@ func pidLockHeld(path string) (bool, error) {
 		return false, fmt.Errorf("open pidfile: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return true, nil
 	}
@@ -231,13 +254,12 @@ func newSignalRelay(signals <-chan os.Signal) *signalRelay {
 }
 
 func (r *signalRelay) dispatch(sig os.Signal) {
-	if isShutdownSignal(sig) {
+	switch {
+	case isShutdownSignal(sig):
 		if !isClosed(r.shutdown) {
 			close(r.shutdown)
 		}
-		return
-	}
-	if sig == syscall.SIGUSR2 {
+	case sig == syscall.SIGUSR2 && !isClosed(r.shutdown):
 		select {
 		case r.upgrade <- struct{}{}:
 		default:
@@ -339,6 +361,9 @@ func waitDelay(delay time.Duration, shutdown <-chan struct{}) bool {
 }
 
 func launchWorker(cfg supervisorConfig, shutdown <-chan struct{}) (*workerProc, error) {
+	if isClosed(shutdown) {
+		return nil, errShutdownRequested
+	}
 	w, err := cfg.spawn(cfg.cfgPath, cfg.execPath)
 	if err != nil {
 		return nil, fmt.Errorf("spawn worker: %w", err)
@@ -351,26 +376,28 @@ func launchWorker(cfg supervisorConfig, shutdown <-chan struct{}) (*workerProc, 
 }
 
 func waitReady(w *workerProc, timeout time.Duration, shutdown <-chan struct{}) error {
+	if isClosed(w.ready) {
+		return nil
+	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for {
-		if isClosed(w.ready) {
-			return nil
-		}
-		select {
-		case <-w.ready:
-			return nil
-		case <-w.exited:
-			return readyAfterExit(w)
-		case <-timer.C:
-			return fmt.Errorf("worker %d did not become ready within %s", w.pid, timeout)
-		case <-shutdown:
-			return errShutdownRequested
-		}
+	select {
+	case <-w.ready:
+		return nil
+	case <-w.exited:
+		return readyAfterExit(w, timeout, timer.C, shutdown)
+	case <-timer.C:
+		return readyTimeoutError(w, timeout)
+	case <-shutdown:
+		return errShutdownRequested
 	}
 }
 
-func readyAfterExit(w *workerProc) error {
+// readyAfterExit waits for watchReady to settle after the worker exited so a
+// ready line already in the pipe is accepted. It stays bounded by the
+// remaining readiness timeout and the supervisor shutdown channel so a
+// lingering child holding the ready pipe cannot hang the supervisor.
+func readyAfterExit(w *workerProc, timeout time.Duration, timeoutC <-chan time.Time, shutdown <-chan struct{}) error {
 	if isClosed(w.ready) {
 		return nil
 	}
@@ -385,7 +412,15 @@ func readyAfterExit(w *workerProc) error {
 			return nil
 		}
 		return fmt.Errorf("worker %d exited before ready", w.pid)
+	case <-timeoutC:
+		return readyTimeoutError(w, timeout)
+	case <-shutdown:
+		return errShutdownRequested
 	}
+}
+
+func readyTimeoutError(w *workerProc, timeout time.Duration) error {
+	return fmt.Errorf("worker %d did not become ready within %s", w.pid, timeout)
 }
 
 func isClosed(ch <-chan struct{}) bool {

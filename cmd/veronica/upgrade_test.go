@@ -121,7 +121,23 @@ func TestRunUpgradeErrors(t *testing.T) {
 			t.Fatalf("acquirePidLock failed: %v", err)
 		}
 		defer func() { _ = lock.Release() }()
-		assertUpgradeHintError(t, cfgPath)
+		signaled := false
+		err = runUpgrade(cfgPath, func(int, os.Signal) error {
+			signaled = true
+			return nil
+		}, &bytes.Buffer{})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "no running supervisor found") {
+			t.Fatalf("error = %q, must not claim no supervisor is running", err)
+		}
+		if !strings.Contains(err.Error(), "pidfile") {
+			t.Fatalf("error = %q, want invalid pidfile message", err)
+		}
+		if signaled {
+			t.Fatal("did not expect signal to be sent")
+		}
 	})
 
 	t.Run("signal error propagates", func(t *testing.T) {

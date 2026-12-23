@@ -47,6 +47,7 @@ func (f *downstreamFactory) CreateClient(ctx context.Context, cfg domain.ModuleC
 }
 
 func main() {
+	markReadyFDCloseOnExec()
 	rootCmd := newRootCmd()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -267,6 +268,22 @@ func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel co
 		}
 	}
 	cancel()
+}
+
+// markReadyFDCloseOnExec marks the supervisor readiness pipe close-on-exec
+// before the worker mounts modules. Child processes spawned by the worker
+// (for example stdio module servers) must not inherit the write end, or the
+// supervisor blocks waiting for EOF after the worker exits.
+func markReadyFDCloseOnExec() {
+	raw := os.Getenv(readyFDEnv)
+	if raw == "" {
+		return
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil || fd < 3 {
+		return
+	}
+	syscall.CloseOnExec(fd)
 }
 
 func notifyReady() error {
