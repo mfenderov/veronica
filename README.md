@@ -144,6 +144,23 @@ Veronica equips connected AI agents with tools to manage their own tool environm
 | `veronica_reauth_module` | Force immediate OAuth token renewal and header injection | `name` |
 | `veronica_status` | Gateway health, memory footprint, uptime, active tool counts | None |
 
+### Tool Discovery Mode
+
+Set `server.tool_discovery: true` in `config.yaml` to hide the downstream
+`tools/list` entries. The existing `veronica_*` meta-tools stay visible
+alongside two new discovery meta-tools (11 tools total). This keeps every
+harness's context small while all mounted tools stay reachable on demand:
+
+| Meta-Tool | Purpose | Parameters |
+| :--- | :--- | :--- |
+| `veronica_search_tools` | Search active tools by intent or keywords; returns matches with full input schemas | `query` (required), `limit` (default 5, max 20) |
+| `veronica_call_tool` | Execute a tool found by search by its exact name | `name`, `arguments` |
+
+Flow: `veronica_search_tools {"query": "search slack messages"}` returns
+`slack_search_public` with its schema, then
+`veronica_call_tool {"name": "slack_search_public", "arguments": {...}}` runs it.
+The mode is off by default; when off, all downstream tools are listed directly.
+
 ---
 
 ## CLI Usage
@@ -456,6 +473,9 @@ server:
   # Optional allowlist for dynamically deployed stdio commands.
   # Empty (default) preserves current local behavior.
   # allowed_commands: [/opt/homebrew/bin/mark42-server]
+  # Opt-in tool discovery: list only the 11 veronica_* meta-tools and find
+  # downstream tools through veronica_search_tools / veronica_call_tool.
+  # tool_discovery: true
 
 modules:
   # Local stdio MCP

@@ -28,6 +28,7 @@ type UpstreamServer struct {
 	registry        *registry.Registry
 	customTools     map[string]customToolEntry
 	downstreamTools map[string]struct{}
+	toolDiscovery   bool
 	httpServer      *http.Server
 }
 
@@ -93,6 +94,15 @@ func (u *UpstreamServer) syncTools() {
 	u.syncToolsLocked()
 }
 
+// SetToolDiscovery switches the upstream catalog between the full downstream
+// tool list (disabled) and gateway meta-tools only (enabled).
+func (u *UpstreamServer) SetToolDiscovery(enabled bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.toolDiscovery = enabled
+	u.syncToolsLocked()
+}
+
 func (u *UpstreamServer) syncToolsLocked() {
 	u.registerCustomToolsLocked()
 	u.registerDownstreamToolsLocked()
@@ -139,6 +149,15 @@ func (u *UpstreamServer) registerCustomToolsLocked() {
 }
 
 func (u *UpstreamServer) registerDownstreamToolsLocked() {
+	var next map[string]struct{}
+	if !u.toolDiscovery {
+		next = u.addDownstreamToolsLocked()
+	}
+	u.removeStaleDownstreamToolsLocked(next)
+	u.downstreamTools = next
+}
+
+func (u *UpstreamServer) addDownstreamToolsLocked() map[string]struct{} {
 	next := make(map[string]struct{}, len(u.downstreamTools))
 	for _, dt := range u.registry.ListTools() {
 		downstreamToolName := dt.Name
@@ -159,12 +178,15 @@ func (u *UpstreamServer) registerDownstreamToolsLocked() {
 			},
 		)
 	}
+	return next
+}
+
+func (u *UpstreamServer) removeStaleDownstreamToolsLocked(next map[string]struct{}) {
 	for stale := range u.downstreamTools {
 		if _, ok := next[stale]; !ok {
 			u.mcpServer.DeleteTools(stale)
 		}
 	}
-	u.downstreamTools = next
 }
 
 func createMCPTool(name, description string, schema any) mcp.Tool {
