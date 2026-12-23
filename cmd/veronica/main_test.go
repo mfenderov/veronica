@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,7 +39,7 @@ func TestNewRootCmd_Subcommands(t *testing.T) {
 		names[c.Name()] = true
 	}
 
-	for _, expected := range []string{"serve", "list", "version", "tui", "doctor", "install-service"} {
+	for _, expected := range []string{"serve", "list", "version", "tui", "doctor", "install-service", "upgrade"} {
 		if !names[expected] {
 			t.Errorf("expected command %s to exist", expected)
 		}
@@ -1259,5 +1262,444 @@ func TestMountAllModulesPartialFailure(t *testing.T) {
 	}
 	if byName["good"] != domain.StatusActive || byName["bad"] != domain.StatusError {
 		t.Fatalf("expected good active and bad error, got %v", byName)
+	}
+}
+
+func TestMarkReadyFDCloseOnExecKeepsReadyFDWritable(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+	fd := int(w.Fd())
+	t.Setenv(readyFDEnv, strconv.Itoa(fd))
+	clearFDCloseOnExec(t, fd)
+
+	markReadyFDCloseOnExec()
+
+	if !hasFDCloseOnExec(t, fd) {
+		t.Fatalf("ready fd %d does not have FD_CLOEXEC set", fd)
+	}
+	if _, err := w.WriteString("ready\n"); err != nil {
+		t.Fatalf("write ready after close-on-exec: %v", err)
+	}
+	buf := make([]byte, 16)
+	n, err := r.Read(buf)
+	if err != nil {
+		t.Fatalf("Read failed: %v", err)
+	}
+	if string(buf[:n]) != "ready\n" {
+		t.Fatalf("ready payload = %q, want %q", buf[:n], "ready\n")
+	}
+}
+
+func TestMarkReadyFDCloseOnExecIgnoresInvalidEnv(t *testing.T) {
+	for _, raw := range []string{"", "not-a-number", "2"} {
+		t.Setenv(readyFDEnv, raw)
+		markReadyFDCloseOnExec()
+	}
+}
+
+func clearFDCloseOnExec(t *testing.T, fd int) {
+	t.Helper()
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl F_GETFD fd %d: %v", fd, errno)
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, flags&^syscall.FD_CLOEXEC); errno != 0 {
+		t.Fatalf("fcntl F_SETFD fd %d: %v", fd, errno)
+	}
+}
+
+func hasFDCloseOnExec(t *testing.T, fd int) bool {
+	t.Helper()
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl F_GETFD fd %d: %v", fd, errno)
+	}
+	return flags&syscall.FD_CLOEXEC != 0
+}
+
+func TestNotifyReadyWritesToPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+	t.Setenv("VERONICA_READY_FD", strconv.Itoa(int(w.Fd())))
+
+	if err := notifyReady(); err != nil {
+		t.Fatalf("notifyReady failed: %v", err)
+	}
+	buf := make([]byte, 16)
+	n, err := r.Read(buf)
+	if err != nil {
+		t.Fatalf("Read failed: %v", err)
+	}
+	if string(buf[:n]) != "ready\n" {
+		t.Fatalf("ready payload = %q, want %q", buf[:n], "ready\n")
+	}
+}
+
+func TestNotifyReadyNoOpsWithoutEnv(t *testing.T) {
+	t.Setenv("VERONICA_READY_FD", "")
+	if err := notifyReady(); err != nil {
+		t.Fatalf("notifyReady without env failed: %v", err)
+	}
+}
+
+func TestNotifyReadyRejectsInvalidFD(t *testing.T) {
+	for _, raw := range []string{"not-a-number", "0", "2"} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("VERONICA_READY_FD", raw)
+			if err := notifyReady(); err == nil {
+				t.Fatalf("expected error for ready fd %q", raw)
+			}
+		})
+	}
+}
+
+func TestServeCmd_WorkerFlagHidden(t *testing.T) {
+	t.Parallel()
+	cmd := newServeCmd()
+	flag := cmd.Flag("worker")
+	if flag == nil {
+		t.Fatal("expected --worker flag on serve")
+	}
+	if !flag.Hidden {
+		t.Fatal("expected --worker flag to be hidden")
+	}
+}
+
+type drainRecordingClient struct {
+	tools   []domain.Tool
+	stopped chan context.Context
+}
+
+func (c *drainRecordingClient) Start(context.Context) error { return nil }
+func (c *drainRecordingClient) Stop(ctx context.Context) error {
+	c.stopped <- ctx
+	return errors.New("stop failed")
+}
+func (c *drainRecordingClient) ListTools(context.Context) ([]domain.Tool, error) {
+	return c.tools, nil
+}
+func (c *drainRecordingClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return domain.ToolResult{}, nil
+}
+func (c *drainRecordingClient) Status() domain.ModuleStatus { return domain.StatusActive }
+
+// replaceStdinWithPipe replaces os.Stdin with a pipe read end and returns the
+// write end. Closing the write end simulates the supervisor losing its lifetime
+// pipe. Not parallel-safe: os.Stdin is process-global.
+func replaceStdinWithPipe(t *testing.T) *os.File {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	oldStdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = oldStdin
+		_ = r.Close()
+		_ = w.Close()
+	})
+	return w
+}
+
+func TestServeHTTPNotifiesReadyAndDrainsOnSignal(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	t.Cleanup(func() { _ = w.Close() })
+	t.Setenv(readyFDEnv, strconv.Itoa(int(w.Fd())))
+	_ = replaceStdinWithPipe(t)
+
+	reg := registry.New()
+	client := &drainRecordingClient{stopped: make(chan context.Context, 1)}
+	if err := reg.Register(domain.NewModule(domain.ModuleConfig{
+		Name: "drainable", Transport: domain.TransportStdio, Command: "/bin/echo",
+	}), client); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	reg.RegisterError(domain.NewModule(domain.ModuleConfig{Name: "broken"}), errors.New("boom"))
+
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:0"}},
+		reg: reg,
+	}
+	upstream := transport.NewUpstreamServer(reg)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(app, upstream, cancel, signals) }()
+
+	ready := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 16)
+		n, _ := r.Read(buf)
+		ready <- string(buf[:n])
+	}()
+
+	timeout, stopTimeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTimeout()
+	select {
+	case got := <-ready:
+		if got != "ready\n" {
+			t.Fatalf("ready payload = %q, want %q", got, "ready\n")
+		}
+	case <-timeout.Done():
+		t.Fatalf("gateway never signalled ready: %v", timeout.Err())
+	}
+
+	signals <- syscall.SIGTERM
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveHTTP returned %v after signal", err)
+		}
+	case <-timeout.Done():
+		t.Fatalf("serveHTTP did not drain after signal: %v", timeout.Err())
+	}
+
+	select {
+	case stopCtx := <-client.stopped:
+		if _, ok := stopCtx.Deadline(); !ok {
+			t.Fatal("module client Stop did not receive the drain context")
+		}
+	default:
+		t.Fatal("module client was not stopped during drain")
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+}
+
+func TestWatchParentLossNoopsWithoutReadyEnv(t *testing.T) {
+	t.Setenv(readyFDEnv, "")
+	if ch := watchParentLoss(); ch != nil {
+		t.Fatal("expected nil parent-loss channel without ready fd env")
+	}
+}
+
+func TestServeHTTPDrainsWhenSupervisorStdinCloses(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	t.Cleanup(func() { _ = w.Close() })
+	t.Setenv(readyFDEnv, strconv.Itoa(int(w.Fd())))
+	supervisorW := replaceStdinWithPipe(t)
+
+	reg := registry.New()
+	client := &drainRecordingClient{stopped: make(chan context.Context, 1)}
+	if err := reg.Register(domain.NewModule(domain.ModuleConfig{
+		Name: "drainable", Transport: domain.TransportStdio, Command: "/bin/echo",
+	}), client); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:0"}},
+		reg: reg,
+	}
+	upstream := transport.NewUpstreamServer(reg)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(app, upstream, cancel, signals) }()
+
+	ready := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 16)
+		n, _ := r.Read(buf)
+		ready <- string(buf[:n])
+	}()
+	timeout, stopTimeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTimeout()
+	select {
+	case got := <-ready:
+		if got != "ready\n" {
+			t.Fatalf("ready payload = %q, want %q", got, "ready\n")
+		}
+	case <-timeout.Done():
+		t.Fatalf("gateway never signalled ready: %v", timeout.Err())
+	}
+
+	if err := supervisorW.Close(); err != nil {
+		t.Fatalf("close supervisor pipe: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveHTTP returned %v after parent loss", err)
+		}
+	case <-timeout.Done():
+		t.Fatalf("serveHTTP did not drain after parent stdin EOF: %v", timeout.Err())
+	}
+	select {
+	case stopCtx := <-client.stopped:
+		if _, ok := stopCtx.Deadline(); !ok {
+			t.Fatal("module client Stop did not receive the drain context")
+		}
+	default:
+		t.Fatal("module client was not stopped during parent-loss drain")
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+}
+
+func TestServeHTTPFailsWhenReadyFDIsInvalid(t *testing.T) {
+	t.Setenv(readyFDEnv, "not-a-number")
+
+	reg := registry.New()
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:0"}},
+		reg: reg,
+	}
+	_, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err := serveHTTP(app, transport.NewUpstreamServer(reg), cancel, make(chan os.Signal, 1))
+	if err == nil || !strings.Contains(err.Error(), readyFDEnv) {
+		t.Fatalf("serveHTTP error = %v, want error mentioning %s", err, readyFDEnv)
+	}
+}
+
+func TestServeHTTPFailsWhenListenFailsWithoutReadySignal(t *testing.T) {
+	t.Setenv(auth.GatewayTokenEnv, "test-token")
+
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { _ = readyR.Close() })
+	t.Cleanup(func() { _ = readyW.Close() })
+	t.Setenv(readyFDEnv, strconv.Itoa(int(readyW.Fd())))
+
+	reg := registry.New()
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "203.0.113.1:0"}},
+		reg: reg,
+	}
+	_, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	if err := serveHTTP(app, transport.NewUpstreamServer(reg), cancel, make(chan os.Signal, 1)); err == nil {
+		t.Fatal("expected listen error for unassignable address")
+	}
+	assertNoReadyBytes(t, readyR, readyW)
+}
+
+func assertNoReadyBytes(t *testing.T, r, w *os.File) {
+	t.Helper()
+	if err := w.Close(); err != nil {
+		t.Fatalf("close ready write end: %v", err)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read ready pipe: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("unexpected ready bytes %q on listen failure", data)
+	}
+}
+
+func TestDrainGatewayWaitsForInFlightRequest(t *testing.T) {
+	upstream := transport.NewUpstreamServer(registry.New())
+	ln, err := transport.ListenReusePort("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenReusePort failed: %v", err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- upstream.ServeListener(ln, handler) }()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	statusCh := make(chan int, 1)
+	reqErrCh := make(chan error, 1)
+	go func() {
+		resp, err := client.Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			reqErrCh <- err
+			return
+		}
+		_ = resp.Body.Close()
+		statusCh <- resp.StatusCode
+	}()
+	waitClosedCh(t, started, 2*time.Second, "in-flight request never reached handler")
+
+	app := &appContext{reg: registry.New()}
+	ctx, cancel := context.WithCancel(t.Context())
+	drainDone := make(chan struct{})
+	go func() {
+		drainGateway(app, upstream, cancel)
+		close(drainDone)
+	}()
+
+	timer := time.NewTimer(50 * time.Millisecond)
+	select {
+	case <-drainDone:
+		timer.Stop()
+		t.Fatal("drainGateway returned while request was in flight")
+	case <-timer.C:
+	}
+
+	close(release)
+	select {
+	case status := <-statusCh:
+		if status != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", status)
+		}
+	case err := <-reqErrCh:
+		t.Fatalf("in-flight request failed during drain: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request did not complete after release")
+	}
+	waitClosedCh(t, drainDone, 2*time.Second, "drainGateway did not return after request completed")
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("ServeListener returned %v after drain", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener did not return after drain")
+	}
+}
+
+func TestServeHTTPFailsWhenGatewayHandlerConfigInvalid(t *testing.T) {
+	reg := registry.New()
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "invalid-addr"}},
+		reg: reg,
+	}
+	_, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	if err := serveHTTP(app, transport.NewUpstreamServer(reg), cancel, make(chan os.Signal, 1)); err == nil {
+		t.Fatal("expected gateway handler configuration error")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +35,9 @@ import (
 // Version is the current release version of Veronica.
 var Version = "0.1.0"
 
+const readyFDEnv = "VERONICA_READY_FD"
+const workerDrainTimeout = 10 * time.Second
+
 type downstreamFactory struct {
 	tokenProvider domain.TokenProvider
 }
@@ -42,6 +47,7 @@ func (f *downstreamFactory) CreateClient(ctx context.Context, cfg domain.ModuleC
 }
 
 func main() {
+	markReadyFDCloseOnExec()
 	rootCmd := newRootCmd()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -67,6 +73,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.Flags().StringVarP(&endpoint, "endpoint", "e", "http://localhost:9090/sse", "Veronica gateway SSE endpoint URL")
 
 	rootCmd.AddCommand(newServeCmd())
+	rootCmd.AddCommand(newUpgradeCmd())
 	rootCmd.AddCommand(newListCmd())
 	rootCmd.AddCommand(newVersionCmd())
 	rootCmd.AddCommand(newTUICmd())
@@ -136,15 +143,22 @@ func setupApp(cfgPath string) (*appContext, error) {
 func newServeCmd() *cobra.Command {
 	var cfgPath string
 	var stdioMode bool
+	var workerMode bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Start the Veronica MCP gateway server",
 		Long:  "Start the Veronica MCP gateway server in HTTP/SSE daemon mode (default) or stdio mode for direct client integration.",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !stdioMode && !workerMode {
+				return runSupervisor(cfgPath)
+			}
 			app, err := setupApp(cfgPath)
 			if err != nil {
 				return err
+			}
+			if workerMode {
+				fmt.Printf("[veronica] worker starting (version %s)\n", Version)
 			}
 			return runServer(app, stdioMode)
 		},
@@ -152,6 +166,8 @@ func newServeCmd() *cobra.Command {
 
 	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "path to config file (default: ~/.config/veronica/config.yaml)")
 	cmd.Flags().BoolVar(&stdioMode, "stdio", false, "run MCP gateway over stdio instead of HTTP/SSE")
+	cmd.Flags().BoolVar(&workerMode, "worker", false, "run as an internal worker process")
+	_ = cmd.Flags().MarkHidden("worker")
 	return cmd
 }
 
@@ -171,18 +187,127 @@ func runServer(app *appContext, stdioMode bool) error {
 	if stdioMode {
 		return upstream.ServeStdio()
 	}
-	return runHTTPServer(upstream, app.cfg.Server, cancel)
+	return runHTTPServer(app, upstream, cancel)
 }
 
-func runHTTPServer(upstream *transport.UpstreamServer, cfg config.ServerConfig, cancel context.CancelFunc) error {
-	handler, err := buildGatewayHandler(upstream, cfg)
+func runHTTPServer(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) error {
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
+	return serveHTTP(app, upstream, cancel, sigChan)
+}
+
+func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, signals <-chan os.Signal) error {
+	handler, err := buildGatewayHandler(upstream, app.cfg.Server)
 	if err != nil {
 		return fmt.Errorf("failed to configure gateway handler: %w", err)
 	}
 
-	setupGracefulShutdown(upstream, cancel)
-	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", cfg.Addr)
-	return upstream.StartWithHandler(cfg.Addr, handler)
+	ln, err := transport.ListenReusePort(app.cfg.Server.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", app.cfg.Server.Addr, err)
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- upstream.ServeListener(ln, handler)
+	}()
+
+	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", app.cfg.Server.Addr)
+	if err := notifyReady(); err != nil {
+		_ = upstream.Close()
+		_ = ln.Close()
+		<-serveErr
+		return fmt.Errorf("failed to signal readiness: %w", err)
+	}
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-signals:
+		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr)
+	case <-watchParentLoss():
+		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr)
+	}
+}
+
+// watchParentLoss watches stdin for EOF when running as a supervised worker.
+// The supervisor holds the write end of the worker's stdin pipe for the worker
+// lifetime, so EOF means the supervisor died and the worker must drain.
+func watchParentLoss() <-chan struct{} {
+	if os.Getenv(readyFDEnv) == "" {
+		return nil
+	}
+	stdin := os.Stdin
+	lost := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, stdin)
+		close(lost)
+	}()
+	return lost
+}
+
+func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error) error {
+	fmt.Println("\n[veronica] Shutting down...")
+	drainGateway(app, upstream, cancel)
+	_ = ln.Close()
+	<-serveErr
+	return nil
+}
+
+func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), workerDrainTimeout)
+	defer shutdownCancel()
+
+	if err := upstream.Shutdown(shutdownCtx); err != nil {
+		_ = upstream.Close()
+	}
+	for _, mod := range app.reg.ListModules() {
+		if downstream := app.reg.GetClient(mod.Name); downstream != nil {
+			_ = downstream.Stop(shutdownCtx)
+		}
+	}
+	cancel()
+}
+
+// markReadyFDCloseOnExec marks the supervisor readiness pipe close-on-exec
+// before the worker mounts modules. Child processes spawned by the worker
+// (for example stdio module servers) must not inherit the write end, or the
+// supervisor blocks waiting for EOF after the worker exits.
+func markReadyFDCloseOnExec() {
+	raw := os.Getenv(readyFDEnv)
+	if raw == "" {
+		return
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil || fd < 3 {
+		return
+	}
+	syscall.CloseOnExec(fd)
+}
+
+func notifyReady() error {
+	raw := os.Getenv(readyFDEnv)
+	if raw == "" {
+		return nil
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", readyFDEnv, err)
+	}
+	if fd < 3 {
+		return fmt.Errorf("invalid %s: fd %d must be >= 3", readyFDEnv, fd)
+	}
+	f := os.NewFile(uintptr(fd), "ready-pipe")
+	if f == nil {
+		return fmt.Errorf("invalid ready fd %d", fd)
+	}
+	_, writeErr := f.WriteString("ready\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 func buildGatewayHandler(upstream *transport.UpstreamServer, cfg config.ServerConfig) (http.Handler, error) {
@@ -211,18 +336,6 @@ func startSupervisor(ctx context.Context, handler *meta.Handler, cfg meta.Superv
 		_ = sup.Run(ctx)
 	}()
 	return sup
-}
-
-func setupGracefulShutdown(upstream *transport.UpstreamServer, cancel context.CancelFunc) {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		fmt.Println("\n[veronica] Shutting down...")
-		_ = upstream.Shutdown(context.Background())
-		cancel()
-	}()
 }
 
 func enabledModule(modCfg domain.ModuleConfig) bool {
