@@ -21,6 +21,7 @@ type ServerConfig struct {
 	OAuthCallbackAddr string   `yaml:"oauth_callback_addr"`
 	AuthTokenFile     string   `yaml:"auth_token_file"`
 	AllowedCommands   []string `yaml:"allowed_commands"`
+	ToolDiscovery     bool     `yaml:"tool_discovery,omitempty"`
 }
 
 // RequiresGatewayAuth reports whether a server address may be reachable beyond the local machine.

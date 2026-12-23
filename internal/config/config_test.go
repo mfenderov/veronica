@@ -150,6 +150,30 @@ func TestWatchBinaryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestToolDiscoveryConfigRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.DefaultConfig()
+	cfg.Server.ToolDiscovery = true
+
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !loaded.Server.ToolDiscovery {
+		t.Fatal("expected tool_discovery to survive yaml round trip")
+	}
+
+	if config.DefaultConfig().Server.ToolDiscovery {
+		t.Fatal("expected tool_discovery to default to false")
+	}
+}
+
 func TestRequiresGatewayAuth(t *testing.T) {
 	tests := []struct {
 		name    string
