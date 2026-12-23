@@ -53,7 +53,7 @@ Non-goals:
 - Search caches tokenized documents in memory and invalidates the cache on
   catalog changes. Query scoring runs per call. No persistent index; no SQLite.
 - Search results include full schemas, so there is no separate describe step.
-- Default result limit is 5, clamped to 1–20.
+- Default result limit is 5; values above 20 are capped at 20.
 - Tool names: `veronica_search_tools`, `veronica_call_tool`.
 
 ## 5. Search
@@ -62,7 +62,7 @@ Non-goals:
 
 `veronica_search_tools` input:
 - `query` (string, required, non-empty after trim)
-- `limit` (integer, optional, default 5, clamped 1–20)
+- `limit` (integer, optional, default 5, max 20)
 
 Output JSON:
 `{"query": "...", "total": N, "tools": [<domain.Tool>...]}`
