@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,13 +23,15 @@ import (
 const initializePayload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"zero-downtime-e2e","version":"1.0.0"}}}`
 
 type supervisorProcess struct {
-	t        *testing.T
-	cmd      *exec.Cmd
-	lines    chan string
-	scanDone chan struct{}
-	scanStop chan struct{}
-	waitCh   chan error
-	waited   bool
+	t          *testing.T
+	cmd        *exec.Cmd
+	lines      chan string
+	scanDone   chan struct{}
+	scanStop   chan struct{}
+	waitCh     chan error
+	waited     bool
+	mu         sync.Mutex
+	workerPIDs []int
 }
 
 func startSupervisor(t *testing.T, binPath, cfgPath string) *supervisorProcess {
@@ -61,15 +64,38 @@ func (p *supervisorProcess) scan(r io.Reader) {
 	defer close(p.lines)
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
+		line := scanner.Text()
+		if pid, ok := parsePidAfter(line, "worker ready (pid "); ok {
+			p.mu.Lock()
+			p.workerPIDs = append(p.workerPIDs, pid)
+			p.mu.Unlock()
+		}
 		select {
-		case p.lines <- scanner.Text():
+		case p.lines <- line:
 		case <-p.scanStop:
 			return
 		}
 	}
 }
 
-func (p *supervisorProcess) waitForLine(want string, timeout time.Duration) {
+func parsePidAfter(line, marker string) (int, bool) {
+	i := strings.Index(line, marker)
+	if i < 0 {
+		return 0, false
+	}
+	rest := line[i+len(marker):]
+	end := strings.IndexByte(rest, ')')
+	if end < 0 {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(rest[:end])
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func (p *supervisorProcess) waitForLine(want string, timeout time.Duration) string {
 	p.t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -80,10 +106,11 @@ func (p *supervisorProcess) waitForLine(want string, timeout time.Duration) {
 				p.t.Fatalf("supervisor output closed before %q", want)
 			}
 			if strings.Contains(line, want) {
-				return
+				return line
 			}
 		case <-timer.C:
 			p.t.Fatalf("timed out after %s waiting for supervisor line %q", timeout, want)
+			return ""
 		}
 	}
 }
@@ -125,6 +152,13 @@ func (p *supervisorProcess) cleanup() {
 		case <-timer.C:
 		}
 		timer.Stop()
+	}
+	p.mu.Lock()
+	workerPIDs := append([]int(nil), p.workerPIDs...)
+	p.mu.Unlock()
+	for _, pid := range workerPIDs {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 	close(p.scanStop)
 	timer := time.NewTimer(5 * time.Second)
@@ -215,19 +249,17 @@ func postInitialize(ctx context.Context, client *http.Client, url string) error 
 	return nil
 }
 
-func buildVeronicaBinary(t *testing.T) string {
+func buildVersionedBinary(t *testing.T, version, outPath string) {
 	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("get working directory: %v", err)
 	}
-	binPath := filepath.Join(t.TempDir(), "veronica")
-	cmd := exec.Command("go", "build", "-o", binPath, "../cmd/veronica")
+	cmd := exec.Command("go", "build", "-ldflags", "-X main.Version="+version, "-o", outPath, "../cmd/veronica")
 	cmd.Dir = wd
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build veronica binary: %v, out: %s", err, out)
+		t.Fatalf("failed to build veronica %s binary: %v, out: %s", version, err, out)
 	}
-	return binPath
 }
 
 func freeLoopbackAddr(t *testing.T) string {
@@ -275,17 +307,38 @@ func assertPidfileRemoved(t *testing.T, pidPath string) {
 	}
 }
 
+func assertProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("expected process pid %d to be gone, kill(0) err: %v", pid, err)
+	}
+}
+
 func TestZeroDowntimeUpgradeE2E(t *testing.T) {
 	// Build before isolating HOME so go build keeps the caller's module and build caches.
-	binPath := buildVeronicaBinary(t)
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "veronica")
+	buildVersionedBinary(t, "v1", binPath)
+	v2Path := filepath.Join(binDir, "veronica.v2")
+	buildVersionedBinary(t, "v2", v2Path)
 	t.Setenv("HOME", t.TempDir())
 	cfgPath, addr := writeSupervisorConfig(t, t.TempDir())
 	pidPath := filepath.Join(filepath.Dir(cfgPath), "veronica.pid")
 
 	proc := startSupervisor(t, binPath, cfgPath)
-	proc.waitForLine("worker ready", 15*time.Second)
+	proc.waitForLine("worker starting (version v1)", 15*time.Second)
+	readyLine := proc.waitForLine("worker ready (pid ", 15*time.Second)
+	oldWorkerPID, ok := parsePidAfter(readyLine, "worker ready (pid ")
+	if !ok {
+		t.Fatalf("could not parse initial worker pid from %q", readyLine)
+	}
 	if _, err := os.Stat(pidPath); err != nil {
 		t.Fatalf("expected pidfile %s after worker ready: %v", pidPath, err)
+	}
+
+	// Install a new binary at the supervisor's invocation path.
+	if err := os.Rename(v2Path, binPath); err != nil {
+		t.Fatalf("install v2 binary at invocation path: %v", err)
 	}
 
 	client := &http.Client{
@@ -299,7 +352,16 @@ func TestZeroDowntimeUpgradeE2E(t *testing.T) {
 
 	upgradeStart := time.Now()
 	runUpgradeCLI(t, binPath, cfgPath)
-	proc.waitForLine("upgrade complete", 30*time.Second)
+	proc.waitForLine("worker starting (version v2)", 30*time.Second)
+	completeLine := proc.waitForLine("upgrade complete (worker pid ", 30*time.Second)
+	newWorkerPID, ok := parsePidAfter(completeLine, "upgrade complete (worker pid ")
+	if !ok {
+		t.Fatalf("could not parse new worker pid from %q", completeLine)
+	}
+	if newWorkerPID == oldWorkerPID {
+		t.Fatalf("worker pid did not change across upgrade: %d", newWorkerPID)
+	}
+	assertProcessGone(t, oldWorkerPID)
 	handoffDuration := time.Since(upgradeStart)
 	hammer.stop()
 
@@ -310,7 +372,8 @@ func TestZeroDowntimeUpgradeE2E(t *testing.T) {
 	if n == 0 {
 		t.Fatal("expected at least one successful request across the handoff")
 	}
-	t.Logf("handoff completed in %s with %d successful requests", handoffDuration.Round(time.Millisecond), n)
+	t.Logf("handoff completed in %s with %d successful requests (worker pid %d -> %d, version v1 -> v2)",
+		handoffDuration.Round(time.Millisecond), n, oldWorkerPID, newWorkerPID)
 
 	if err := proc.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("signal supervisor SIGTERM: %v", err)
@@ -319,4 +382,5 @@ func TestZeroDowntimeUpgradeE2E(t *testing.T) {
 		t.Fatalf("supervisor exited with error: %v", err)
 	}
 	assertPidfileRemoved(t, pidPath)
+	assertProcessGone(t, newWorkerPID)
 }

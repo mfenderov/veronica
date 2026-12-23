@@ -10,22 +10,32 @@ import (
 	"testing"
 )
 
-func TestRunUpgradeSignalsSupervisor(t *testing.T) {
-	t.Parallel()
-
-	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+func holdPidLock(t *testing.T, cfgPath string, pid int) {
+	t.Helper()
 	pidPath, err := pidFilePath(cfgPath)
 	if err != nil {
 		t.Fatalf("pidFilePath failed: %v", err)
 	}
-	if err := writePidFile(pidPath, 4242); err != nil {
-		t.Fatalf("writePidFile failed: %v", err)
+	lock, err := acquirePidLock(pidPath)
+	if err != nil {
+		t.Fatalf("acquirePidLock failed: %v", err)
 	}
+	t.Cleanup(func() { _ = lock.Release() })
+	if err := lock.WritePID(pid); err != nil {
+		t.Fatalf("WritePID failed: %v", err)
+	}
+}
+
+func TestRunUpgradeSignalsSupervisor(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	holdPidLock(t, cfgPath, 4242)
 
 	var gotPID int
 	var gotSig os.Signal
 	var out bytes.Buffer
-	err = runUpgrade(cfgPath, func(pid int, sig os.Signal) error {
+	err := runUpgrade(cfgPath, func(pid int, sig os.Signal) error {
 		gotPID = pid
 		gotSig = sig
 		return nil
@@ -41,33 +51,94 @@ func TestRunUpgradeSignalsSupervisor(t *testing.T) {
 	}
 }
 
+func TestRunUpgradeMissingOrStalePidfileReturnsMigrationHint(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing pidfile", func(t *testing.T) {
+		t.Parallel()
+		cfgPath := filepath.Join(t.TempDir(), "missing", "config.yaml")
+		assertUpgradeHintError(t, cfgPath)
+	})
+	t.Run("stale pidfile without held lock", func(t *testing.T) {
+		t.Parallel()
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		pidPath, err := pidFilePath(cfgPath)
+		if err != nil {
+			t.Fatalf("pidFilePath failed: %v", err)
+		}
+		if err := os.WriteFile(pidPath, []byte("4242"), 0o600); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		assertUpgradeHintError(t, cfgPath)
+	})
+	t.Run("pidfile path is a directory", func(t *testing.T) {
+		t.Parallel()
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		pidPath, err := pidFilePath(cfgPath)
+		if err != nil {
+			t.Fatalf("pidFilePath failed: %v", err)
+		}
+		if err := os.Mkdir(pidPath, 0o700); err != nil {
+			t.Fatalf("Mkdir failed: %v", err)
+		}
+		assertUpgradeHintError(t, cfgPath)
+	})
+}
+
+func assertUpgradeHintError(t *testing.T, cfgPath string) {
+	t.Helper()
+	signaled := false
+	err := runUpgrade(cfgPath, func(int, os.Signal) error {
+		signaled = true
+		return nil
+	}, &bytes.Buffer{})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "restart the service once to migrate") {
+		t.Fatalf("error = %q, want migration hint", err)
+	}
+	if signaled {
+		t.Fatal("did not expect signal to be sent")
+	}
+}
+
 func TestRunUpgradeErrors(t *testing.T) {
 	t.Parallel()
 
-	cfgPath := filepath.Join(t.TempDir(), "missing", "config.yaml")
-	if err := runUpgrade(cfgPath, func(int, os.Signal) error { return nil }, &bytes.Buffer{}); err == nil {
-		t.Fatal("expected error for missing pidfile")
-	}
+	t.Run("invalid pidfile under held lock", func(t *testing.T) {
+		t.Parallel()
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		pidPath, err := pidFilePath(cfgPath)
+		if err != nil {
+			t.Fatalf("pidFilePath failed: %v", err)
+		}
+		if err := os.WriteFile(pidPath, []byte("not-a-pid"), 0o600); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		lock, err := acquirePidLock(pidPath)
+		if err != nil {
+			t.Fatalf("acquirePidLock failed: %v", err)
+		}
+		defer func() { _ = lock.Release() }()
+		assertUpgradeHintError(t, cfgPath)
+	})
 
-	badDir := t.TempDir()
-	badCfg := filepath.Join(badDir, "config.yaml")
-	pidPath, _ := pidFilePath(badCfg)
-	if err := os.WriteFile(pidPath, []byte("not-a-pid"), 0o600); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
-	}
-	if err := runUpgrade(badCfg, func(int, os.Signal) error { return nil }, &bytes.Buffer{}); err == nil {
-		t.Fatal("expected error for invalid pidfile")
-	}
-
-	goodDir := t.TempDir()
-	goodCfg := filepath.Join(goodDir, "config.yaml")
-	goodPid, _ := pidFilePath(goodCfg)
-	if err := writePidFile(goodPid, 999); err != nil {
-		t.Fatalf("writePidFile failed: %v", err)
-	}
-	if err := runUpgrade(goodCfg, func(int, os.Signal) error { return errors.New("denied") }, &bytes.Buffer{}); err == nil {
-		t.Fatal("expected signal error to propagate")
-	}
+	t.Run("signal error propagates", func(t *testing.T) {
+		t.Parallel()
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		holdPidLock(t, cfgPath, 999)
+		sendErr := errors.New("denied")
+		err := runUpgrade(cfgPath, func(pid int, sig os.Signal) error {
+			if pid != 999 || sig != syscall.SIGUSR2 {
+				t.Fatalf("signal called with pid=%d sig=%v, want 999 SIGUSR2", pid, sig)
+			}
+			return sendErr
+		}, &bytes.Buffer{})
+		if !errors.Is(err, sendErr) {
+			t.Fatalf("error = %v, want wrapped send error", err)
+		}
+	})
 }
 
 func TestUpgradeCmdHasConfigFlag(t *testing.T) {

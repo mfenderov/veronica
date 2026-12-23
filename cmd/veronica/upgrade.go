@@ -9,6 +9,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const upgradeMigrationHint = "no running supervisor found; if you upgraded from an older single-process version, restart the service once to migrate"
+
 func newUpgradeCmd() *cobra.Command {
 	var cfgPath string
 	cmd := &cobra.Command{
@@ -35,9 +37,16 @@ func runUpgrade(cfgPath string, send func(pid int, sig os.Signal) error, out io.
 	if err != nil {
 		return err
 	}
+	held, err := pidLockHeld(pidPath)
+	if err != nil {
+		return fmt.Errorf("%s (%s): %w", upgradeMigrationHint, pidPath, err)
+	}
+	if !held {
+		return fmt.Errorf("%s (%s)", upgradeMigrationHint, pidPath)
+	}
 	pid, err := readPidFile(pidPath)
 	if err != nil {
-		return fmt.Errorf("no running supervisor found (%s): %w", pidPath, err)
+		return fmt.Errorf("%s (%s): %w", upgradeMigrationHint, pidPath, err)
 	}
 	if err := send(pid, syscall.SIGUSR2); err != nil {
 		return fmt.Errorf("failed to signal supervisor pid %d: %w", pid, err)

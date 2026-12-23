@@ -40,6 +40,118 @@ func TestListenReusePortSameAddress(t *testing.T) {
 	}
 }
 
+func TestListenReusePortClosingOneLeavesOtherServing(t *testing.T) {
+	t.Parallel()
+
+	first, err := transport.ListenReusePort("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("first ListenReusePort failed: %v", err)
+	}
+	t.Cleanup(func() { _ = first.Close() })
+	second, err := transport.ListenReusePort(first.Addr().String())
+	if err != nil {
+		t.Fatalf("second ListenReusePort failed: %v", err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+
+	firstSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	secondSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("second"))
+	})}
+	firstErr := make(chan error, 1)
+	secondErr := make(chan error, 1)
+	go func() { firstErr <- firstSrv.Serve(first) }()
+	go func() { secondErr <- secondSrv.Serve(second) }()
+
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first listener: %v", err)
+	}
+	select {
+	case <-firstErr:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first server did not stop after listener close")
+	}
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	for i := 0; i < 5; i++ {
+		resp, err := client.Get("http://" + second.Addr().String() + "/")
+		if err != nil {
+			t.Fatalf("request %d after closing first listener failed: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body %d: %v", i, err)
+		}
+		if string(body) != "second" {
+			t.Fatalf("body %d = %q, want %q", i, body, "second")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := secondSrv.Shutdown(ctx); err != nil {
+		t.Fatalf("second server Shutdown failed: %v", err)
+	}
+	select {
+	case <-secondErr:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second server did not stop after Shutdown")
+	}
+}
+
+func TestUpstreamServerCloseStopsServing(t *testing.T) {
+	t.Parallel()
+
+	upstream := transport.NewUpstreamServer(registry.New())
+	ln, err := transport.ListenReusePort("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenReusePort failed: %v", err)
+	}
+	serveErr := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	go func() { serveErr <- upstream.ServeListener(ln, handler) }()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+
+	if err := upstream.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("ServeListener returned %v, want nil after Close", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener did not return after Close")
+	}
+	if resp, err := client.Get("http://" + ln.Addr().String() + "/"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected request after Close to fail")
+	}
+}
+
 func TestServeListenerServesAndShutsDown(t *testing.T) {
 	t.Parallel()
 

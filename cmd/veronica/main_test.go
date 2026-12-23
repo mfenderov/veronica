@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1294,9 +1295,13 @@ func TestNotifyReadyNoOpsWithoutEnv(t *testing.T) {
 }
 
 func TestNotifyReadyRejectsInvalidFD(t *testing.T) {
-	t.Setenv("VERONICA_READY_FD", "not-a-number")
-	if err := notifyReady(); err == nil {
-		t.Fatal("expected error for invalid ready fd")
+	for _, raw := range []string{"not-a-number", "0", "2"} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("VERONICA_READY_FD", raw)
+			if err := notifyReady(); err == nil {
+				t.Fatalf("expected error for ready fd %q", raw)
+			}
+		})
 	}
 }
 
@@ -1330,6 +1335,25 @@ func (c *drainRecordingClient) CallTool(context.Context, domain.ToolCall) (domai
 }
 func (c *drainRecordingClient) Status() domain.ModuleStatus { return domain.StatusActive }
 
+// replaceStdinWithPipe replaces os.Stdin with a pipe read end and returns the
+// write end. Closing the write end simulates the supervisor losing its lifetime
+// pipe. Not parallel-safe: os.Stdin is process-global.
+func replaceStdinWithPipe(t *testing.T) *os.File {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	oldStdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = oldStdin
+		_ = r.Close()
+		_ = w.Close()
+	})
+	return w
+}
+
 func TestServeHTTPNotifiesReadyAndDrainsOnSignal(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -1338,6 +1362,7 @@ func TestServeHTTPNotifiesReadyAndDrainsOnSignal(t *testing.T) {
 	t.Cleanup(func() { _ = r.Close() })
 	t.Cleanup(func() { _ = w.Close() })
 	t.Setenv(readyFDEnv, strconv.Itoa(int(w.Fd())))
+	_ = replaceStdinWithPipe(t)
 
 	reg := registry.New()
 	client := &drainRecordingClient{stopped: make(chan context.Context, 1)}
@@ -1401,6 +1426,83 @@ func TestServeHTTPNotifiesReadyAndDrainsOnSignal(t *testing.T) {
 	}
 }
 
+func TestWatchParentLossNoopsWithoutReadyEnv(t *testing.T) {
+	t.Setenv(readyFDEnv, "")
+	if ch := watchParentLoss(); ch != nil {
+		t.Fatal("expected nil parent-loss channel without ready fd env")
+	}
+}
+
+func TestServeHTTPDrainsWhenSupervisorStdinCloses(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	t.Cleanup(func() { _ = w.Close() })
+	t.Setenv(readyFDEnv, strconv.Itoa(int(w.Fd())))
+	supervisorW := replaceStdinWithPipe(t)
+
+	reg := registry.New()
+	client := &drainRecordingClient{stopped: make(chan context.Context, 1)}
+	if err := reg.Register(domain.NewModule(domain.ModuleConfig{
+		Name: "drainable", Transport: domain.TransportStdio, Command: "/bin/echo",
+	}), client); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:0"}},
+		reg: reg,
+	}
+	upstream := transport.NewUpstreamServer(reg)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(app, upstream, cancel, signals) }()
+
+	ready := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 16)
+		n, _ := r.Read(buf)
+		ready <- string(buf[:n])
+	}()
+	timeout, stopTimeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTimeout()
+	select {
+	case got := <-ready:
+		if got != "ready\n" {
+			t.Fatalf("ready payload = %q, want %q", got, "ready\n")
+		}
+	case <-timeout.Done():
+		t.Fatalf("gateway never signalled ready: %v", timeout.Err())
+	}
+
+	if err := supervisorW.Close(); err != nil {
+		t.Fatalf("close supervisor pipe: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveHTTP returned %v after parent loss", err)
+		}
+	case <-timeout.Done():
+		t.Fatalf("serveHTTP did not drain after parent stdin EOF: %v", timeout.Err())
+	}
+	select {
+	case stopCtx := <-client.stopped:
+		if _, ok := stopCtx.Deadline(); !ok {
+			t.Fatal("module client Stop did not receive the drain context")
+		}
+	default:
+		t.Fatal("module client was not stopped during parent-loss drain")
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+}
+
 func TestServeHTTPFailsWhenReadyFDIsInvalid(t *testing.T) {
 	t.Setenv(readyFDEnv, "not-a-number")
 
@@ -1418,8 +1520,16 @@ func TestServeHTTPFailsWhenReadyFDIsInvalid(t *testing.T) {
 	}
 }
 
-func TestServeHTTPFailsWhenListenFails(t *testing.T) {
+func TestServeHTTPFailsWhenListenFailsWithoutReadySignal(t *testing.T) {
 	t.Setenv(auth.GatewayTokenEnv, "test-token")
+
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { _ = readyR.Close() })
+	t.Cleanup(func() { _ = readyW.Close() })
+	t.Setenv(readyFDEnv, strconv.Itoa(int(readyW.Fd())))
 
 	reg := registry.New()
 	app := &appContext{
@@ -1431,6 +1541,96 @@ func TestServeHTTPFailsWhenListenFails(t *testing.T) {
 
 	if err := serveHTTP(app, transport.NewUpstreamServer(reg), cancel, make(chan os.Signal, 1)); err == nil {
 		t.Fatal("expected listen error for unassignable address")
+	}
+	assertNoReadyBytes(t, readyR, readyW)
+}
+
+func assertNoReadyBytes(t *testing.T, r, w *os.File) {
+	t.Helper()
+	if err := w.Close(); err != nil {
+		t.Fatalf("close ready write end: %v", err)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read ready pipe: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("unexpected ready bytes %q on listen failure", data)
+	}
+}
+
+func TestDrainGatewayWaitsForInFlightRequest(t *testing.T) {
+	upstream := transport.NewUpstreamServer(registry.New())
+	ln, err := transport.ListenReusePort("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenReusePort failed: %v", err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- upstream.ServeListener(ln, handler) }()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	statusCh := make(chan int, 1)
+	reqErrCh := make(chan error, 1)
+	go func() {
+		resp, err := client.Get("http://" + ln.Addr().String() + "/")
+		if err != nil {
+			reqErrCh <- err
+			return
+		}
+		_ = resp.Body.Close()
+		statusCh <- resp.StatusCode
+	}()
+	waitClosedCh(t, started, 2*time.Second, "in-flight request never reached handler")
+
+	app := &appContext{reg: registry.New()}
+	ctx, cancel := context.WithCancel(t.Context())
+	drainDone := make(chan struct{})
+	go func() {
+		drainGateway(app, upstream, cancel)
+		close(drainDone)
+	}()
+
+	timer := time.NewTimer(50 * time.Millisecond)
+	select {
+	case <-drainDone:
+		timer.Stop()
+		t.Fatal("drainGateway returned while request was in flight")
+	case <-timer.C:
+	}
+
+	close(release)
+	select {
+	case status := <-statusCh:
+		if status != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", status)
+		}
+	case err := <-reqErrCh:
+		t.Fatalf("in-flight request failed during drain: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight request did not complete after release")
+	}
+	waitClosedCh(t, drainDone, 2*time.Second, "drainGateway did not return after request completed")
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("ServeListener returned %v after drain", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener did not return after drain")
 	}
 }
 

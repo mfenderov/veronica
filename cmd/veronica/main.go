@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -155,6 +156,9 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if workerMode {
+				fmt.Printf("[veronica] worker starting (version %s)\n", Version)
+			}
 			return runServer(app, stdioMode)
 		},
 	}
@@ -220,12 +224,34 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 	case err := <-serveErr:
 		return err
 	case <-signals:
-		fmt.Println("\n[veronica] Shutting down...")
-		drainGateway(app, upstream, cancel)
-		_ = ln.Close()
-		<-serveErr
+		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr)
+	case <-watchParentLoss():
+		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr)
+	}
+}
+
+// watchParentLoss watches stdin for EOF when running as a supervised worker.
+// The supervisor holds the write end of the worker's stdin pipe for the worker
+// lifetime, so EOF means the supervisor died and the worker must drain.
+func watchParentLoss() <-chan struct{} {
+	if os.Getenv(readyFDEnv) == "" {
 		return nil
 	}
+	stdin := os.Stdin
+	lost := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, stdin)
+		close(lost)
+	}()
+	return lost
+}
+
+func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error) error {
+	fmt.Println("\n[veronica] Shutting down...")
+	drainGateway(app, upstream, cancel)
+	_ = ln.Close()
+	<-serveErr
+	return nil
 }
 
 func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) {
@@ -251,6 +277,9 @@ func notifyReady() error {
 	fd, err := strconv.Atoi(raw)
 	if err != nil {
 		return fmt.Errorf("invalid %s: %w", readyFDEnv, err)
+	}
+	if fd < 3 {
+		return fmt.Errorf("invalid %s: fd %d must be >= 3", readyFDEnv, fd)
 	}
 	f := os.NewFile(uintptr(fd), "ready-pipe")
 	if f == nil {

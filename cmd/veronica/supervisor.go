@@ -23,21 +23,32 @@ const (
 	supervisorKillWait     = 5 * time.Second
 )
 
+var errShutdownRequested = errors.New("supervisor shutdown requested")
+
 type workerProc struct {
-	pid    int
-	ready  <-chan struct{}
-	exited <-chan struct{}
-	signal func(os.Signal) error
+	pid       int
+	ready     <-chan struct{}
+	readyDone <-chan struct{}
+	exited    <-chan struct{}
+	signal    func(os.Signal) error
 }
 
 type supervisorConfig struct {
 	cfgPath      string
 	execPath     string
-	pidPath      string
 	readyTimeout time.Duration
 	drainTimeout time.Duration
 	restartDelay time.Duration
 	spawn        func(cfgPath, execPath string) (*workerProc, error)
+}
+
+// pidLock holds an exclusive flock on the supervisor pidfile for the lifetime
+// of the supervisor. The kernel releases the lock automatically if the process
+// dies, so a held lock means a live supervisor owns the pidfile and stale
+// pidfiles can be detected without trusting the recorded PID.
+type pidLock struct {
+	file *os.File
+	path string
 }
 
 func pidFilePath(cfgPath string) (string, error) {
@@ -52,14 +63,74 @@ func pidFilePath(cfgPath string) (string, error) {
 	return filepath.Join(filepath.Dir(absPath), pidFileName), nil
 }
 
-func writePidFile(path string, pid int) error {
+func acquirePidLock(path string) (*pidLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create pidfile directory: %w", err)
+		return nil, fmt.Errorf("create pidfile directory: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(strconv.Itoa(pid)), 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open pidfile: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, pidLockHeldError(path)
+		}
+		return nil, fmt.Errorf("lock pidfile: %w", err)
+	}
+	return &pidLock{file: f, path: path}, nil
+}
+
+func pidLockHeldError(path string) error {
+	if pid, err := readPidFile(path); err == nil {
+		return fmt.Errorf("another supervisor is already running (pid %d)", pid)
+	}
+	return errors.New("another supervisor is already running")
+}
+
+func (l *pidLock) WritePID(pid int) error {
+	if err := l.file.Truncate(0); err != nil {
+		return fmt.Errorf("truncate pidfile: %w", err)
+	}
+	if _, err := l.file.WriteAt([]byte(strconv.Itoa(pid)), 0); err != nil {
 		return fmt.Errorf("write pidfile: %w", err)
 	}
 	return nil
+}
+
+func (l *pidLock) Release() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	// Remove the path while still holding the lock so a new supervisor that
+	// acquires the path after unlink cannot have its pidfile removed by us.
+	removeErr := os.Remove(l.path)
+	unlockErr := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	closeErr := l.file.Close()
+	l.file = nil
+	return errors.Join(removeErr, unlockErr, closeErr)
+}
+
+// pidLockHeld reports whether a live supervisor currently holds the pidfile
+// lock. It opens the existing pidfile without creating it.
+func pidLockHeld(path string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open pidfile: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("probe pidfile lock: %w", err)
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false, nil
 }
 
 func readPidFile(path string) (int, error) {
@@ -81,14 +152,14 @@ func readPidFile(path string) (int, error) {
 	return pid, nil
 }
 
-func removePidFile(path string) {
-	_ = os.Remove(path)
-}
-
 func runSupervisor(cfgPath string) error {
 	if cfgPath == "" {
 		cfgPath, _ = defaultPaths()
 	}
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
 	pidPath, err := pidFilePath(cfgPath)
 	if err != nil {
 		return err
@@ -97,19 +168,18 @@ func runSupervisor(cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := writePidFile(pidPath, os.Getpid()); err != nil {
+	lock, err := acquirePidLock(pidPath)
+	if err != nil {
 		return err
 	}
-	defer removePidFile(pidPath)
-
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	defer func() { _ = lock.Release() }()
+	if err := lock.WritePID(os.Getpid()); err != nil {
+		return err
+	}
 
 	return runSupervisorLoop(supervisorConfig{
 		cfgPath:      cfgPath,
 		execPath:     execPath,
-		pidPath:      pidPath,
 		readyTimeout: supervisorReadyTimeout,
 		drainTimeout: supervisorDrainTimeout,
 		restartDelay: supervisorRestartDelay,
@@ -118,25 +188,84 @@ func runSupervisor(cfgPath string) error {
 }
 
 func runSupervisorLoop(cfg supervisorConfig, signals <-chan os.Signal) error {
-	active, err := launchWorker(cfg)
+	relay := newSignalRelay(signals)
+	defer relay.Close()
+
+	active, err := launchWorker(cfg, relay.shutdown)
+	if errors.Is(err, errShutdownRequested) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	logWorkerReady(active.pid)
-	return superviseLoop(cfg, active, signals)
+	return superviseLoop(cfg, active, relay)
 }
 
-func superviseLoop(cfg supervisorConfig, active *workerProc, signals <-chan os.Signal) error {
+type signalRelay struct {
+	shutdown chan struct{}
+	upgrade  chan struct{}
+	done     chan struct{}
+}
+
+func newSignalRelay(signals <-chan os.Signal) *signalRelay {
+	r := &signalRelay{
+		shutdown: make(chan struct{}),
+		upgrade:  make(chan struct{}, 1),
+		done:     make(chan struct{}),
+	}
+	go func() {
+		for {
+			select {
+			case sig, ok := <-signals:
+				if !ok {
+					return
+				}
+				r.dispatch(sig)
+			case <-r.done:
+				return
+			}
+		}
+	}()
+	return r
+}
+
+func (r *signalRelay) dispatch(sig os.Signal) {
+	if isShutdownSignal(sig) {
+		if !isClosed(r.shutdown) {
+			close(r.shutdown)
+		}
+		return
+	}
+	if sig == syscall.SIGUSR2 {
+		select {
+		case r.upgrade <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *signalRelay) Close() {
+	close(r.done)
+}
+
+func superviseLoop(cfg supervisorConfig, active *workerProc, relay *signalRelay) error {
 	for {
 		select {
-		case sig := <-signals:
-			next, done := handleSignal(cfg, active, sig)
-			if done {
+		case <-relay.shutdown:
+			stopActiveOnShutdown(active, cfg.drainTimeout)
+			return nil
+		case <-relay.upgrade:
+			next, ok := handoff(cfg, active, relay)
+			if !ok {
 				return nil
 			}
 			active = next
 		case <-active.exited:
-			next, err := restartWorker(cfg)
+			next, err := restartWorker(cfg, relay)
+			if errors.Is(err, errShutdownRequested) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -145,78 +274,117 @@ func superviseLoop(cfg supervisorConfig, active *workerProc, signals <-chan os.S
 	}
 }
 
-func handleSignal(cfg supervisorConfig, active *workerProc, sig os.Signal) (*workerProc, bool) {
-	switch sig {
-	case syscall.SIGUSR2:
-		return handoff(cfg, active), false
-	case os.Interrupt, syscall.SIGTERM:
-		if err := stopWorker(active, cfg.drainTimeout); err != nil {
-			fmt.Printf("[veronica] Warn: %v\n", err)
-		}
-		return nil, true
-	default:
-		return active, false
-	}
+func isShutdownSignal(sig os.Signal) bool {
+	return sig == os.Interrupt || sig == syscall.SIGTERM
 }
 
-func handoff(cfg supervisorConfig, active *workerProc) *workerProc {
-	next, err := launchWorker(cfg)
+func handoff(cfg supervisorConfig, active *workerProc, relay *signalRelay) (*workerProc, bool) {
+	next, err := launchWorker(cfg, relay.shutdown)
+	if errors.Is(err, errShutdownRequested) {
+		stopActiveOnShutdown(active, cfg.drainTimeout)
+		return nil, false
+	}
 	if err != nil {
 		fmt.Printf("[veronica] Warn: upgrade failed: %v\n", err)
-		return active
+		return active, true
 	}
-	if err := stopWorker(active, cfg.drainTimeout); err != nil {
+	if err := stopWorker(active, cfg.drainTimeout, relay.shutdown); err != nil {
+		if errors.Is(err, errShutdownRequested) {
+			stopActiveOnShutdown(next, cfg.drainTimeout)
+			return nil, false
+		}
 		fmt.Printf("[veronica] Warn: %v\n", err)
 	}
 	fmt.Printf("[veronica] upgrade complete (worker pid %d)\n", next.pid)
-	return next
+	return next, true
 }
 
-func restartWorker(cfg supervisorConfig) (*workerProc, error) {
+func stopActiveOnShutdown(w *workerProc, drainTimeout time.Duration) {
+	if err := stopWorker(w, drainTimeout, nil); err != nil {
+		fmt.Printf("[veronica] Warn: %v\n", err)
+	}
+}
+
+func restartWorker(cfg supervisorConfig, relay *signalRelay) (*workerProc, error) {
 	fmt.Printf("[veronica] Warn: worker exited; restarting\n")
-	waitDelay(cfg.restartDelay)
-	next, err := launchWorker(cfg)
+	if !waitDelay(cfg.restartDelay, relay.shutdown) {
+		return nil, errShutdownRequested
+	}
+	if isClosed(relay.shutdown) {
+		return nil, errShutdownRequested
+	}
+	next, err := launchWorker(cfg, relay.shutdown)
 	if err != nil {
+		if errors.Is(err, errShutdownRequested) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("restart worker: %w", err)
 	}
 	logWorkerReady(next.pid)
 	return next, nil
 }
 
-func waitDelay(delay time.Duration) {
+func waitDelay(delay time.Duration, shutdown <-chan struct{}) bool {
 	if delay <= 0 {
-		return
+		return !isClosed(shutdown)
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
-	<-timer.C
+	select {
+	case <-timer.C:
+		return true
+	case <-shutdown:
+		return false
+	}
 }
 
-func launchWorker(cfg supervisorConfig) (*workerProc, error) {
+func launchWorker(cfg supervisorConfig, shutdown <-chan struct{}) (*workerProc, error) {
 	w, err := cfg.spawn(cfg.cfgPath, cfg.execPath)
 	if err != nil {
 		return nil, fmt.Errorf("spawn worker: %w", err)
 	}
-	if err := waitReady(w, cfg.readyTimeout); err != nil {
+	if err := waitReady(w, cfg.readyTimeout, shutdown); err != nil {
 		killWorker(w)
 		return nil, err
 	}
 	return w, nil
 }
 
-func waitReady(w *workerProc, timeout time.Duration) error {
+func waitReady(w *workerProc, timeout time.Duration, shutdown <-chan struct{}) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	for {
+		if isClosed(w.ready) {
+			return nil
+		}
+		select {
+		case <-w.ready:
+			return nil
+		case <-w.exited:
+			return readyAfterExit(w)
+		case <-timer.C:
+			return fmt.Errorf("worker %d did not become ready within %s", w.pid, timeout)
+		case <-shutdown:
+			return errShutdownRequested
+		}
+	}
+}
+
+func readyAfterExit(w *workerProc) error {
+	if isClosed(w.ready) {
+		return nil
+	}
+	if w.readyDone == nil {
+		return fmt.Errorf("worker %d exited before ready", w.pid)
+	}
 	select {
 	case <-w.ready:
 		return nil
-	case <-w.exited:
+	case <-w.readyDone:
 		if isClosed(w.ready) {
 			return nil
 		}
 		return fmt.Errorf("worker %d exited before ready", w.pid)
-	case <-timer.C:
-		return fmt.Errorf("worker %d did not become ready within %s", w.pid, timeout)
 	}
 }
 
@@ -231,27 +399,42 @@ func isClosed(ch <-chan struct{}) bool {
 
 func killWorker(w *workerProc) {
 	_ = w.signal(os.Kill)
-	_ = waitExited(w.exited, supervisorKillWait)
+	waitExitedFor(w.exited, supervisorKillWait)
 }
 
-func stopWorker(w *workerProc, drainTimeout time.Duration) error {
+func stopWorker(w *workerProc, drainTimeout time.Duration, shutdown <-chan struct{}) error {
 	_ = w.signal(syscall.SIGTERM)
-	if waitExited(w.exited, drainTimeout) {
+	exited, interrupted := waitExited(w.exited, drainTimeout, shutdown)
+	if exited {
 		return nil
 	}
 	_ = w.signal(os.Kill)
-	_ = waitExited(w.exited, drainTimeout)
+	waitExitedFor(w.exited, supervisorKillWait)
+	if interrupted {
+		return errShutdownRequested
+	}
 	return fmt.Errorf("worker %d did not exit within %s; killed", w.pid, drainTimeout)
 }
 
-func waitExited(exited <-chan struct{}, timeout time.Duration) bool {
+func waitExited(exited <-chan struct{}, timeout time.Duration, shutdown <-chan struct{}) (bool, bool) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-exited:
-		return true
+		return true, false
 	case <-timer.C:
-		return false
+		return false, false
+	case <-shutdown:
+		return false, true
+	}
+}
+
+func waitExitedFor(exited <-chan struct{}, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-exited:
+	case <-timer.C:
 	}
 }
 
@@ -259,10 +442,16 @@ func logWorkerReady(pid int) {
 	fmt.Printf("[veronica] worker ready (pid %d)\n", pid)
 }
 
+// resolveWorkerExecPath resolves the binary a supervisor spawns workers from
+// using the supervisor's invocation path (os.Args[0]), not os.Executable, so a
+// symlinked install path picks up a newly installed binary on the next spawn.
 func resolveWorkerExecPath() (string, error) {
 	return resolveExecutablePath(os.Args[0], exec.LookPath, filepath.Abs)
 }
 
+// resolveExecutablePath resolves arg0 to an absolute path without resolving
+// symlinks (unlike os.Executable): bare names go through lookPath, paths are
+// made absolute by abs. Used for worker/supervisor invocation paths.
 func resolveExecutablePath(arg0 string, lookPath func(string) (string, error), abs func(string) (string, error)) (string, error) {
 	if arg0 == "" {
 		return "", errors.New("cannot resolve worker executable: empty invocation path")
@@ -287,36 +476,57 @@ func spawnWorker(cfgPath, execPath string) (*workerProc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create ready pipe: %w", err)
 	}
+	lifeR, lifeW, err := os.Pipe()
+	if err != nil {
+		_ = readyR.Close()
+		_ = readyW.Close()
+		return nil, fmt.Errorf("create worker lifetime pipe: %w", err)
+	}
 
 	cmd := exec.Command(execPath, "serve", "--worker", "--config", cfgPath)
+	cmd.Stdin = lifeR
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = []*os.File{readyW}
 	cmd.Env = append(os.Environ(), readyFDEnv+"=3")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_ = readyR.Close()
 		_ = readyW.Close()
+		_ = lifeR.Close()
+		_ = lifeW.Close()
 		return nil, fmt.Errorf("start worker: %w", err)
 	}
 	_ = readyW.Close()
+	_ = lifeR.Close()
 
+	pid := cmd.Process.Pid
 	ready := make(chan struct{})
+	readyDone := make(chan struct{})
 	exited := make(chan struct{})
-	go watchReady(readyR, ready)
+	go watchReady(readyR, ready, readyDone)
 	go func() {
 		_ = cmd.Wait()
+		_ = lifeW.Close()
 		close(exited)
 	}()
 
 	return &workerProc{
-		pid:    cmd.Process.Pid,
-		ready:  ready,
-		exited: exited,
-		signal: cmd.Process.Signal,
+		pid:       pid,
+		ready:     ready,
+		readyDone: readyDone,
+		exited:    exited,
+		signal: func(sig os.Signal) error {
+			if sig == os.Kill {
+				return syscall.Kill(-pid, syscall.SIGKILL)
+			}
+			return cmd.Process.Signal(sig)
+		},
 	}, nil
 }
 
-func watchReady(r *os.File, ready chan<- struct{}) {
+func watchReady(r *os.File, ready chan<- struct{}, done chan<- struct{}) {
+	defer close(done)
 	defer r.Close()
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
