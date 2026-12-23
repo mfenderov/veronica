@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -223,34 +225,74 @@ func setupGracefulShutdown(upstream *transport.UpstreamServer, cancel context.Ca
 	}()
 }
 
-func mountAllModules(ctx context.Context, cfg *config.Config, factory *downstreamFactory, reg *registry.Registry, quiet bool) {
-	for _, modCfg := range cfg.Modules {
-		mountSingleModule(ctx, modCfg, factory, reg, quiet)
-	}
+func enabledModule(modCfg domain.ModuleConfig) bool {
+	return !modCfg.Disabled && strings.TrimSpace(modCfg.Name) != ""
 }
 
-func mountSingleModule(ctx context.Context, modCfg domain.ModuleConfig, factory *downstreamFactory, reg *registry.Registry, quiet bool) {
-	if modCfg.Disabled || strings.TrimSpace(modCfg.Name) == "" {
-		return
-	}
+func mountModule(ctx context.Context, modCfg domain.ModuleConfig, factory meta.ClientFactory, reg *registry.Registry) (int, error) {
 	mod := domain.NewModule(modCfg)
 	cli, err := startModuleClient(ctx, modCfg, factory)
 	if err != nil {
-		logModuleWarn(quiet, err)
 		reg.RegisterError(mod, err)
-		return
+		return 0, err
 	}
 	if err := reg.Register(mod, cli); err != nil {
-		logModuleWarn(quiet, fmt.Errorf("register %s: %w", modCfg.Name, err))
 		reg.RegisterError(mod, err)
-		return
+		return 0, fmt.Errorf("register %s: %w", modCfg.Name, err)
 	}
-	if !quiet {
-		logMountedModule(os.Stdout, modCfg.Name, len(mod.Tools))
+	return len(mod.Tools), nil
+}
+
+func mountAllModules(ctx context.Context, cfg *config.Config, factory meta.ClientFactory, reg *registry.Registry, quiet bool) {
+	names := make([]string, 0, len(cfg.Modules))
+	for name, modCfg := range cfg.Modules {
+		if enabledModule(modCfg) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+
+	type outcome struct {
+		toolCount int
+		err       error
+	}
+	results := make([]outcome, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		modCfg := cfg.Modules[name]
+		wg.Go(func() {
+			toolCount, err := mountModule(ctx, modCfg, factory, reg)
+			results[i] = outcome{toolCount: toolCount, err: err}
+		})
+	}
+	wg.Wait()
+
+	for i, name := range names {
+		if results[i].err != nil {
+			logModuleWarn(quiet, results[i].err)
+			continue
+		}
+		if !quiet {
+			logMountedModule(os.Stdout, name, results[i].toolCount)
+		}
 	}
 }
 
-func startModuleClient(ctx context.Context, modCfg domain.ModuleConfig, factory *downstreamFactory) (domain.DownstreamClient, error) {
+func mountSingleModule(ctx context.Context, modCfg domain.ModuleConfig, factory meta.ClientFactory, reg *registry.Registry, quiet bool) {
+	if !enabledModule(modCfg) {
+		return
+	}
+	toolCount, err := mountModule(ctx, modCfg, factory, reg)
+	if err != nil {
+		logModuleWarn(quiet, err)
+		return
+	}
+	if !quiet {
+		logMountedModule(os.Stdout, modCfg.Name, toolCount)
+	}
+}
+
+func startModuleClient(ctx context.Context, modCfg domain.ModuleConfig, factory meta.ClientFactory) (domain.DownstreamClient, error) {
 	cli, err := factory.CreateClient(ctx, modCfg)
 	if err != nil {
 		return nil, fmt.Errorf("create client %s: %w", modCfg.Name, err)

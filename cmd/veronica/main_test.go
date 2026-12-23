@@ -1038,3 +1038,153 @@ func TestRegisterMetaTools_ToolDiscoveryFlag(t *testing.T) {
 		}
 	}
 }
+
+type gatedMountClient struct {
+	name    string
+	started chan<- string
+	release <-chan struct{}
+}
+
+func (c *gatedMountClient) Start(ctx context.Context) error {
+	c.started <- c.name
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (c *gatedMountClient) Stop(context.Context) error { return nil }
+func (c *gatedMountClient) ListTools(context.Context) ([]domain.Tool, error) {
+	return []domain.Tool{{Name: "echo"}}, nil
+}
+func (c *gatedMountClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return transport.ResultText("ok"), nil
+}
+func (c *gatedMountClient) Status() domain.ModuleStatus { return domain.StatusActive }
+
+type failingMountClient struct{ err error }
+
+func (c *failingMountClient) Start(context.Context) error { return c.err }
+func (c *failingMountClient) Stop(context.Context) error  { return nil }
+func (c *failingMountClient) ListTools(context.Context) ([]domain.Tool, error) {
+	return nil, c.err
+}
+func (c *failingMountClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return domain.ToolResult{}, c.err
+}
+func (c *failingMountClient) Status() domain.ModuleStatus { return domain.StatusError }
+
+type mountTestFactory struct {
+	started chan<- string
+	release <-chan struct{}
+	fail    map[string]error
+}
+
+func (f *mountTestFactory) CreateClient(_ context.Context, cfg domain.ModuleConfig) (domain.DownstreamClient, error) {
+	if err := f.fail[cfg.Name]; err != nil {
+		return &failingMountClient{err: err}, nil
+	}
+	return &gatedMountClient{name: cfg.Name, started: f.started, release: f.release}, nil
+}
+
+func TestMountAllModulesConcurrent(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	cfg := config.DefaultConfig()
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		cfg.AddModule(domain.ModuleConfig{Name: name, Transport: domain.TransportStdio, Command: "/bin/" + name})
+	}
+	cfg.AddModule(domain.ModuleConfig{Name: "off", Transport: domain.TransportStdio, Command: "/bin/off", Disabled: true})
+
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	factory := &mountTestFactory{started: started, release: release}
+	reg := registry.New()
+
+	done := make(chan struct{})
+	go func() {
+		mountAllModules(ctx, cfg, factory, reg, true)
+		close(done)
+	}()
+
+	seen := make(map[string]bool)
+	for len(seen) < 3 {
+		select {
+		case name := <-started:
+			seen[name] = true
+		case <-ctx.Done():
+			close(release)
+			t.Fatalf("expected 3 modules to start concurrently, saw %v", seen)
+		}
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("mountAllModules did not finish after release")
+	}
+
+	if len(reg.ListModules()) != 3 {
+		t.Fatalf("expected 3 registered modules, got %d", len(reg.ListModules()))
+	}
+	for _, mod := range reg.ListModules() {
+		if mod.Status != domain.StatusActive {
+			t.Fatalf("expected %s active, got %s", mod.Name, mod.Status)
+		}
+	}
+}
+
+func TestMountAllModulesPartialFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	cfg := config.DefaultConfig()
+	cfg.AddModule(domain.ModuleConfig{Name: "good", Transport: domain.TransportStdio, Command: "/bin/good"})
+	cfg.AddModule(domain.ModuleConfig{Name: "bad", Transport: domain.TransportStdio, Command: "/bin/bad"})
+
+	started := make(chan string, 1)
+	release := make(chan struct{})
+	factory := &mountTestFactory{
+		started: started,
+		release: release,
+		fail:    map[string]error{"bad": errors.New("boom")},
+	}
+	reg := registry.New()
+
+	done := make(chan struct{})
+	go func() {
+		mountAllModules(ctx, cfg, factory, reg, true)
+		close(done)
+	}()
+
+	select {
+	case name := <-started:
+		if name != "good" {
+			t.Fatalf("unexpected started module %q", name)
+		}
+	case <-ctx.Done():
+		t.Fatal("good module did not start")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("mountAllModules did not finish after release")
+	}
+
+	modules := reg.ListModules()
+	if len(modules) != 2 {
+		t.Fatalf("expected 2 registered modules, got %d", len(modules))
+	}
+	byName := map[string]domain.ModuleStatus{}
+	for _, mod := range modules {
+		byName[mod.Name] = mod.Status
+	}
+	if byName["good"] != domain.StatusActive || byName["bad"] != domain.StatusError {
+		t.Fatalf("expected good active and bad error, got %v", byName)
+	}
+}
