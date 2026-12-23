@@ -102,7 +102,8 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
 - `internal/registry/traces.go`: `RingBufferTraceRecorder(100)`.
 - `internal/transport/downstream.go`: `DownstreamAdapter`, `NewDownstreamClient`
   (validates only, no connection), `Start/Stop/ListTools/CallTool`.
-- `internal/transport/upstream.go`: `UpstreamServer`, `RegisterCustomTool`, `syncTools`.
+- `internal/transport/upstream.go`: `UpstreamServer`, `RegisterCustomTool`, `syncTools`,
+  `SetToolDiscovery` (hides/removes downstream tools from the MCP server when enabled).
 - `internal/transport/auth.go`: `WithBearerAuth` (constant-time compare, `WWW-Authenticate: Bearer`).
 - `internal/transport/retry.go`: `RetryRoundTripper` + `DefaultRetryConfig`.
 - `internal/auth/`: `oauth.go` (OAuthManager: Get/EnsureValid/Refresh/StartInteractiveFlow,
@@ -110,11 +111,19 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   (local callback listener), `store.go` (FileAuthStore + `ImportFromOpenCode`),
   `gateway_token.go` (`LoadGatewayToken`, `VERONICA_GATEWAY_TOKEN`).
 - `internal/config/config.go`: `ServerConfig` (`Addr`, `OAuthCallbackAddr`,
-  `AuthTokenFile`, `AllowedCommands`), `Config` (mutex + `Modules` map),
+  `AuthTokenFile`, `AllowedCommands`, `ToolDiscovery`), `Config` (mutex + `Modules` map),
   `Load/Save/AddModule/RemoveModule/GetModule`, `RequiresGatewayAuth`,
   `DefaultConfig` (`127.0.0.1:9090`, `127.0.0.1:9091`).
 - `internal/meta/tools.go`: `Handler` (implements `domain.PodService`),
   `DeployModule/RecallModule/ToggleModule/ReauthModule/RestartDaemon/Status/ListModules/RecentTraces/SetWatchBinary`.
+- `internal/meta/discovery.go`: tool discovery mode. `SearchTools(ctx, query, limit)`
+  ranks active tools with BM25 (k1=1.2, b=0.75; weights name ×3, module ×2,
+  description ×1, arguments ×1; exact 1.0, symmetric prefix ≥4 chars 0.6; exact
+  full-name boost; default limit 5, max 20) over a lazily built in-memory index
+  cached on `Handler` (`searchMu`/`searchIndex`) and cleared by the
+  `registry.OnToolsChanged` listener. `InvokeTool(ctx, name, arguments)` forwards
+  through `registry.CallTool`. `ToolSearchResult` is `{query,total,tools}` with
+  non-nil `tools`.
 - `internal/meta/policy.go`: `CommandPolicy` allowlist. `supervisor.go`: health+hotswap
   loop (`DefaultSupervisorInterval 30s`, `ProbeTimeout 5s`, `RestartTimeout 30s`).
   `fingerprint.go`: `resolveModuleBinary/hashFile`, `shimCommands`.
@@ -123,7 +132,9 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
 - `internal/tui/`: Bubble Tea `Model` over `domain.PodService`
   (`model.go/update.go/views.go/styles.go/live.go`); bottom pane events/traces.
 - `e2e/gateway_e2e_test.go`: full lifecycle (mock stdio binary built with `go build`,
-  mock remote enforcing `Bearer valid-token`, mock OAuth server).
+  mock remote enforcing `Bearer valid-token`, mock OAuth server). `TestToolDiscoveryE2E`
+  covers discovery mode over streamable HTTP: hidden downstream tools, search, proxied
+  call, direct-call failure, and deploy/recall reflected in search.
 - `tools/goarch/`: architecture-test helper only.
 - `.github/workflows/ci.yml`: jobs `lint` (golangci + tidy check) -> `test`
   (race+shuffle + `make crap`) -> `build`; `release` job on main push does
@@ -180,10 +191,19 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   visible with error status and stops+drops any still-registered client so failed
   restarts cannot orphan it. `rebuildCatalogLocked` aggregates only `StatusActive`
   modules, sorted by module name.
-- Meta-tools actually registered in `registerMetaTools` (9): `veronica_status`,
+- Meta-tools registered in `registerMetaTools` (9 always): `veronica_status`,
   `veronica_list_modules`, `veronica_deploy_module`, `veronica_recall_module`,
   `veronica_toggle_module`, `veronica_set_watch_binary`, `veronica_reauth_module`,
-  `veronica_restart_daemon`, `veronica_traces`. Deploy/toggle/recall handlers in
+  `veronica_restart_daemon`, `veronica_traces`. With `server.tool_discovery: true`
+  (`ServerConfig.ToolDiscovery`, default off) two more are registered —
+  `veronica_search_tools` (schema `query` required, `limit` optional) and
+  `veronica_call_tool` (schema `name` required, `arguments` optional) — for 11
+  visible tools total, and `runServer` calls
+  `upstream.SetToolDiscovery(app.cfg.Server.ToolDiscovery)` so downstream tools are
+  not registered on the MCP server. Without the flag behavior is unchanged.
+  Discovery handlers in `main.go` wrap `domain.ErrToolNotFound` as
+  `tool %q not found; call veronica_search_tools to find the exact name`; other
+  errors pass through. Deploy/toggle/recall handlers in
   `main.go` persist to config.yaml (`AddModule` / `RemoveModule` / flip `Disabled`)
   and `Save` (error ignored with `_ =`). `parseTracesLimit` defaults to 20.
 - `CommandPolicy`: empty `AllowedCommands` means allow-all (`allowed == nil`).
@@ -246,6 +266,12 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   so cancellation during deploy does not abort `ListTools`.
 - `syncToolsLocked` re-registers custom tools before downstream tools and always
   broadcasts `tools/list_changed`, even when the catalog is empty.
+- In tool discovery mode downstream tools are absent from `tools/list` and a direct
+  `tools/call` to them fails with tool-not-found; `veronica_call_tool` is the only
+  route (it still calls `registry.CallTool`, so traces record the real module/tool).
+  A search racing a catalog change may briefly reuse the pre-change cached snapshot;
+  the `OnToolsChanged` listener clears it for later calls. Search schemas are
+  indexed from top-level `properties` (names, descriptions, enums) and `required`.
 - `NewDownstreamClient` never dials; forgetting `Start` yields `ErrModuleNotFound`
   from `ListTools`/`CallTool` (nil `mcpClient`), which is misleading.
 - `updateConfigModuleDisabled` silently no-ops if the name is absent from yaml;
