@@ -217,9 +217,12 @@ lock on `veronica.pid` beside the config file (default
 `~/.config/veronica/veronica.pid`, 0600) for its lifetime, so only one
 supervisor can run per config directory; a second `veronica serve` exits with
 `another supervisor is already running (pid N)` instead of co-binding the port.
-The supervisor runs the gateway as a worker process that binds the listen
-address with `SO_REUSEPORT`, so a replacement worker can bind the same port
-while the old worker keeps serving.
+The supervisor binds the configured listen address once with `SO_REUSEPORT`
+and owns that listening socket for its lifetime. It passes a duplicate of the
+socket to each worker as fd 4 (`VERONICA_LISTENER_FD=4`), so workers inherit and
+serve on the same socket instead of binding their own. Direct non-supervised
+runs (for example a manual `serve --worker`) still bind their own `SO_REUSEPORT`
+listener.
 
 Install the new binary at the supervisor's invocation path (for example the
 Homebrew symlink or the path the service unit runs). The supervisor resolves
@@ -234,12 +237,16 @@ The command checks that the pidfile lock is held by a live supervisor and sends
 `SIGUSR2`. A missing or stale (unlocked) pidfile returns a migration hint:
 `no running supervisor found; if you upgraded from an older single-process
 version, restart the service once to migrate`. The supervisor starts a
-replacement worker from the installed binary, waits until it is ready, then
-sends `SIGTERM` to the old worker. At drain start the old worker closes legacy
-`/sse` sessions (clients reconnect to the new worker) and drains in-flight HTTP
-and Streamable HTTP requests for up to 10 seconds before closing remaining
-connections and exiting. If the replacement worker fails to start, it is killed
-and the old worker keeps serving.
+replacement worker from the installed binary, waits until it is ready on the
+shared listening socket, then sends `SIGTERM` to the old worker. At drain start
+the old worker closes legacy `/sse` sessions (clients reconnect to the new
+worker), closes only its duplicate of the shared listening socket, and lets
+connections it already accepted finish before HTTP shutdown. In-flight HTTP and
+Streamable HTTP requests drain for up to 10 seconds before remaining connections
+close and the worker exits. Connections pending in the shared accept queue stay
+open and are accepted by the new worker, so handoff does not reset or drop
+pending connections (no RST/EOF). If the replacement worker fails to start, it
+is killed and the old worker keeps serving.
 
 The first install of this version needs one normal service restart to replace
 the old single-process daemon with a supervisor; until then `veronica upgrade`

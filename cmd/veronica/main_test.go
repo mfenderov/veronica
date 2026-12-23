@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1265,39 +1266,119 @@ func TestMountAllModulesPartialFailure(t *testing.T) {
 	}
 }
 
-func TestMarkReadyFDCloseOnExecKeepsReadyFDWritable(t *testing.T) {
-	r, w, err := os.Pipe()
+func TestMarkInheritedFDsCloseOnExecMarksReadyAndListenerFDs(t *testing.T) {
+	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("Pipe failed: %v", err)
 	}
-	defer func() { _ = r.Close() }()
-	defer func() { _ = w.Close() }()
-	fd := int(w.Fd())
-	t.Setenv(readyFDEnv, strconv.Itoa(fd))
-	clearFDCloseOnExec(t, fd)
-
-	markReadyFDCloseOnExec()
-
-	if !hasFDCloseOnExec(t, fd) {
-		t.Fatalf("ready fd %d does not have FD_CLOEXEC set", fd)
+	defer func() { _ = readyR.Close() }()
+	defer func() { _ = readyW.Close() }()
+	listenerR, listenerW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
 	}
-	if _, err := w.WriteString("ready\n"); err != nil {
+	defer func() { _ = listenerR.Close() }()
+	defer func() { _ = listenerW.Close() }()
+	readyFD := int(readyW.Fd())
+	listenerFD := int(listenerW.Fd())
+	t.Setenv(readyFDEnv, strconv.Itoa(readyFD))
+	t.Setenv(listenerFDEnv, strconv.Itoa(listenerFD))
+	clearFDCloseOnExec(t, readyFD)
+	clearFDCloseOnExec(t, listenerFD)
+
+	markInheritedFDsCloseOnExec()
+
+	if !hasFDCloseOnExec(t, readyFD) {
+		t.Fatalf("ready fd %d does not have FD_CLOEXEC set", readyFD)
+	}
+	if !hasFDCloseOnExec(t, listenerFD) {
+		t.Fatalf("listener fd %d does not have FD_CLOEXEC set", listenerFD)
+	}
+	if _, err := readyW.WriteString("ready\n"); err != nil {
 		t.Fatalf("write ready after close-on-exec: %v", err)
 	}
-	buf := make([]byte, 16)
-	n, err := r.Read(buf)
+	if _, err := listenerW.WriteString("listener\n"); err != nil {
+		t.Fatalf("write listener after close-on-exec: %v", err)
+	}
+	readyBuf := make([]byte, 16)
+	n, err := readyR.Read(readyBuf)
 	if err != nil {
 		t.Fatalf("Read failed: %v", err)
 	}
-	if string(buf[:n]) != "ready\n" {
-		t.Fatalf("ready payload = %q, want %q", buf[:n], "ready\n")
+	if string(readyBuf[:n]) != "ready\n" {
+		t.Fatalf("ready payload = %q, want %q", readyBuf[:n], "ready\n")
+	}
+	listenerBuf := make([]byte, 16)
+	n, err = listenerR.Read(listenerBuf)
+	if err != nil {
+		t.Fatalf("Read listener marker failed: %v", err)
+	}
+	if string(listenerBuf[:n]) != "listener\n" {
+		t.Fatalf("listener payload = %q, want %q", listenerBuf[:n], "listener\n")
 	}
 }
 
-func TestMarkReadyFDCloseOnExecIgnoresInvalidEnv(t *testing.T) {
-	for _, raw := range []string{"", "not-a-number", "2"} {
-		t.Setenv(readyFDEnv, raw)
-		markReadyFDCloseOnExec()
+func TestMarkInheritedFDsCloseOnExecIgnoresInvalidEnv(t *testing.T) {
+	for _, env := range []string{readyFDEnv, listenerFDEnv} {
+		for _, raw := range []string{"", "not-a-number", "2"} {
+			t.Setenv(readyFDEnv, "")
+			t.Setenv(listenerFDEnv, "")
+			t.Setenv(env, raw)
+			markInheritedFDsCloseOnExec()
+		}
+	}
+}
+
+func TestWorkerListenerFallsBackToReusePort(t *testing.T) {
+	t.Setenv(listenerFDEnv, "")
+	ln, err := workerListener("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("workerListener fallback failed: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	if ln.Addr() == nil {
+		t.Fatal("fallback listener has nil address")
+	}
+}
+
+func TestWorkerListenerRejectsInvalidFDEnv(t *testing.T) {
+	for _, raw := range []string{"not-a-number", "0", "2"} {
+		t.Setenv(listenerFDEnv, raw)
+		_, err := workerListener("127.0.0.1:0")
+		if err == nil || !strings.Contains(err.Error(), listenerFDEnv) {
+			t.Fatalf("workerListener with %s=%q error = %v, want error mentioning %s", listenerFDEnv, raw, err, listenerFDEnv)
+		}
+	}
+}
+
+func TestWorkerListenerUsesInheritedFD(t *testing.T) {
+	original, err := transport.ListenReusePort("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenReusePort failed: %v", err)
+	}
+	t.Cleanup(func() { _ = original.Close() })
+	tcpLn, ok := original.(*net.TCPListener)
+	if !ok {
+		t.Fatalf("listener type = %T, want *net.TCPListener", original)
+	}
+	file, err := tcpLn.File()
+	if err != nil {
+		t.Fatalf("listener File failed: %v", err)
+	}
+	fd, err := syscall.Dup(int(file.Fd()))
+	_ = file.Close()
+	if err != nil {
+		t.Fatalf("dup listener fd: %v", err)
+	}
+	t.Setenv(listenerFDEnv, strconv.Itoa(fd))
+
+	ln, err := workerListener("127.0.0.1:1")
+	if err != nil {
+		t.Fatalf("workerListener with inherited fd failed: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	if ln.Addr().String() != original.Addr().String() {
+		t.Fatalf("inherited listener addr = %s, want %s", ln.Addr(), original.Addr())
 	}
 }
 
@@ -1559,6 +1640,117 @@ func TestServeHTTPDrainsWhenSupervisorStdinCloses(t *testing.T) {
 	}
 }
 
+func TestServeHTTPServesInheritedListenerAndKeepsSharedSocketOpen(t *testing.T) {
+	original, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	t.Cleanup(func() { _ = original.Close() })
+	file, err := original.(*net.TCPListener).File()
+	if err != nil {
+		t.Fatalf("listener File failed: %v", err)
+	}
+	fd, err := syscall.Dup(int(file.Fd()))
+	_ = file.Close()
+	if err != nil {
+		t.Fatalf("dup listener fd: %v", err)
+	}
+	t.Setenv(listenerFDEnv, strconv.Itoa(fd))
+
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { _ = readyR.Close() })
+	t.Cleanup(func() { _ = readyW.Close() })
+	t.Setenv(readyFDEnv, strconv.Itoa(int(readyW.Fd())))
+	_ = replaceStdinWithPipe(t)
+
+	reg := registry.New()
+	app := &appContext{
+		cfg: &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:1"}},
+		reg: reg,
+	}
+	upstream := transport.NewUpstreamServer(reg)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(app, upstream, cancel, signals) }()
+
+	ready := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 16)
+		n, _ := readyR.Read(buf)
+		ready <- string(buf[:n])
+	}()
+	timeout, stopTimeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTimeout()
+	select {
+	case got := <-ready:
+		if got != "ready\n" {
+			t.Fatalf("ready payload = %q, want %q", got, "ready\n")
+		}
+	case <-timeout.Done():
+		t.Fatalf("gateway never signalled ready: %v", timeout.Err())
+	}
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Post("http://"+original.Addr().String()+"/mcp", "application/json", strings.NewReader(initializeRequestPayload))
+	if err != nil {
+		t.Fatalf("POST to inherited listener failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	signals <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveHTTP returned %v after signal", err)
+		}
+	case <-timeout.Done():
+		t.Fatalf("serveHTTP did not drain after signal: %v", timeout.Err())
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+
+	replacement := transport.NewUpstreamServer(registry.New())
+	serveErr := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	go func() { serveErr <- replacement.ServeListener(original, handler) }()
+	resp, err = client.Get("http://" + original.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("shared socket stopped serving after worker drain: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("replacement status = %d, want 204", resp.StatusCode)
+	}
+	if err := replacement.Close(); err != nil {
+		t.Fatalf("close replacement: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("replacement ServeListener returned %v", err)
+		}
+	case <-timeout.Done():
+		t.Fatalf("replacement ServeListener did not stop: %v", timeout.Err())
+	}
+}
+
+const initializeRequestPayload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"serve-http-test","version":"1.0.0"}}}`
+
 func TestServeHTTPFailsWhenReadyFDIsInvalid(t *testing.T) {
 	t.Setenv(readyFDEnv, "not-a-number")
 
@@ -1653,7 +1845,7 @@ func TestDrainGatewayWaitsForInFlightRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	drainDone := make(chan struct{})
 	go func() {
-		drainGateway(app, upstream, cancel)
+		drainGateway(app, upstream, cancel, nil)
 		close(drainDone)
 	}()
 

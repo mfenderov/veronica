@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -319,6 +321,17 @@ func writeWorkerScript(t *testing.T, body string) string {
 	return path
 }
 
+func writeSupervisorConfig(t *testing.T, path, addr string) {
+	t.Helper()
+	content := fmt.Sprintf("server:\n  addr: %s\n  oauth_callback_addr: 127.0.0.1:0\n", addr)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("create config dir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write supervisor config: %v", err)
+	}
+}
+
 func waitClosedCh(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg string) {
 	t.Helper()
 	timer := time.NewTimer(timeout)
@@ -337,12 +350,13 @@ func TestSpawnWorkerReadyAndArgs(t *testing.T) {
 	script := writeWorkerScript(t, `dir=$(dirname "$4")
 printf '%s\n' "$@" > "$dir/args"
 printf '%s' "$VERONICA_READY_FD" > "$dir/fd"
+printf '%s' "$VERONICA_LISTENER_FD" > "$dir/listener-fd"
 echo noise >&3
 echo ready >&3
 exit 0
 `)
 
-	proc, err := spawnWorker(cfgPath, script)
+	proc, err := spawnWorker(cfgPath, script, nil)
 	if err != nil {
 		t.Fatalf("spawnWorker failed: %v", err)
 	}
@@ -369,11 +383,65 @@ exit 0
 	if string(fdRaw) != "3" {
 		t.Fatalf("%s = %q, want %q", readyFDEnv, string(fdRaw), "3")
 	}
+	listenerFDRaw, err := os.ReadFile(filepath.Join(cfgDir, "listener-fd"))
+	if err != nil {
+		t.Fatalf("read listener fd marker: %v", err)
+	}
+	if len(listenerFDRaw) != 0 {
+		t.Fatalf("%s = %q, want empty without shared listener", listenerFDEnv, string(listenerFDRaw))
+	}
+}
+
+func TestSpawnWorkerPassesSharedListenerFD(t *testing.T) {
+	t.Parallel()
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	sourcePath := filepath.Join(cfgDir, "listener-source")
+	if err := os.WriteFile(sourcePath, []byte("shared-listener"), 0o600); err != nil {
+		t.Fatalf("write listener source: %v", err)
+	}
+	listenerFile, err := os.Open(sourcePath)
+	if err != nil {
+		t.Fatalf("open listener source: %v", err)
+	}
+	t.Cleanup(func() { _ = listenerFile.Close() })
+
+	script := writeWorkerScript(t, `dir=$(dirname "$4")
+printf '%s' "$VERONICA_LISTENER_FD" > "$dir/listener-fd"
+cat <&4 > "$dir/listener-data"
+echo ready >&3
+exit 0
+`)
+
+	proc, err := spawnWorker(cfgPath, script, listenerFile)
+	if err != nil {
+		t.Fatalf("spawnWorker failed: %v", err)
+	}
+	waitClosedCh(t, proc.ready, 5*time.Second, "worker did not signal ready")
+	waitClosedCh(t, proc.exited, 5*time.Second, "worker did not exit")
+
+	listenerFDRaw, err := os.ReadFile(filepath.Join(cfgDir, "listener-fd"))
+	if err != nil {
+		t.Fatalf("read listener fd marker: %v", err)
+	}
+	if string(listenerFDRaw) != "4" {
+		t.Fatalf("%s = %q, want %q", listenerFDEnv, string(listenerFDRaw), "4")
+	}
+	data, err := os.ReadFile(filepath.Join(cfgDir, "listener-data"))
+	if err != nil {
+		t.Fatalf("read listener data: %v", err)
+	}
+	if string(data) != "shared-listener" {
+		t.Fatalf("child read fd 4 = %q, want %q", data, "shared-listener")
+	}
+	if _, err := listenerFile.Stat(); err != nil {
+		t.Fatalf("parent listener file was closed before supervisor exit: %v", err)
+	}
 }
 
 func TestSpawnWorkerStartError(t *testing.T) {
 	t.Parallel()
-	if _, err := spawnWorker("/tmp/config.yaml", filepath.Join(t.TempDir(), "missing")); err == nil {
+	if _, err := spawnWorker("/tmp/config.yaml", filepath.Join(t.TempDir(), "missing"), nil); err == nil {
 		t.Fatal("expected error starting missing worker binary")
 	}
 }
@@ -383,7 +451,7 @@ func TestWaitReadyAcceptsReadyThenImmediateExit(t *testing.T) {
 	script := writeWorkerScript(t, `echo ready >&3
 exit 0
 `)
-	proc, err := spawnWorker(filepath.Join(t.TempDir(), "config.yaml"), script)
+	proc, err := spawnWorker(filepath.Join(t.TempDir(), "config.yaml"), script, nil)
 	if err != nil {
 		t.Fatalf("spawnWorker failed: %v", err)
 	}
@@ -397,7 +465,7 @@ func TestWaitReadyRejectsExitBeforeReady(t *testing.T) {
 	t.Parallel()
 	script := writeWorkerScript(t, `exit 0
 `)
-	proc, err := spawnWorker(filepath.Join(t.TempDir(), "config.yaml"), script)
+	proc, err := spawnWorker(filepath.Join(t.TempDir(), "config.yaml"), script, nil)
 	if err != nil {
 		t.Fatalf("spawnWorker failed: %v", err)
 	}
@@ -415,7 +483,7 @@ func TestWaitReadyExitBeforeReadyWithLingeringChildTimesOut(t *testing.T) {
 printf '%s\n' "$!" > "$(dirname "$4")/child.pid"
 exit 1
 `)
-	proc, err := spawnWorker(cfgPath, script)
+	proc, err := spawnWorker(cfgPath, script, nil)
 	if err != nil {
 		t.Fatalf("spawnWorker failed: %v", err)
 	}
@@ -576,7 +644,7 @@ exit 1
 		readyTimeout: time.Minute,
 		drainTimeout: time.Second,
 		spawn: func(cfgPath, execPath string) (*workerProc, error) {
-			proc, err := spawnWorker(cfgPath, execPath)
+			proc, err := spawnWorker(cfgPath, execPath, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -628,7 +696,7 @@ printf 'ready\n' >&3
 wait
 `)
 
-	proc, err := spawnWorker(cfgPath, script)
+	proc, err := spawnWorker(cfgPath, script, nil)
 	if err != nil {
 		t.Fatalf("spawnWorker failed: %v", err)
 	}
@@ -719,7 +787,9 @@ exit 0
 func TestRunSupervisorWritesAndRemovesPidFile(t *testing.T) {
 	cfgDir := t.TempDir()
 	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	writeSupervisorConfig(t, cfgPath, "127.0.0.1:0")
 	script := writeWorkerScript(t, `cat "$(dirname "$4")/veronica.pid" > "$(dirname "$4")/pid-copy"
+printf '%s' "$VERONICA_LISTENER_FD" > "$(dirname "$4")/listener-fd"
 exit 1
 `)
 	oldArg0 := os.Args[0]
@@ -737,6 +807,13 @@ exit 1
 	if string(raw) != strconv.Itoa(os.Getpid()) {
 		t.Fatalf("pidfile contents = %q, want %q", string(raw), strconv.Itoa(os.Getpid()))
 	}
+	listenerFDRaw, err := os.ReadFile(filepath.Join(cfgDir, "listener-fd"))
+	if err != nil {
+		t.Fatalf("read listener fd: %v", err)
+	}
+	if string(listenerFDRaw) != "4" {
+		t.Fatalf("%s = %q, want %q", listenerFDEnv, string(listenerFDRaw), "4")
+	}
 	if _, statErr := os.Stat(filepath.Join(cfgDir, "veronica.pid")); !os.IsNotExist(statErr) {
 		t.Fatalf("pidfile was not removed: %v", statErr)
 	}
@@ -745,6 +822,8 @@ exit 1
 func TestRunSupervisorDefaultConfigPath(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	cfgDir := filepath.Join(home, ".config", "veronica")
+	writeSupervisorConfig(t, filepath.Join(cfgDir, "config.yaml"), "127.0.0.1:0")
 	script := writeWorkerScript(t, `cat "$(dirname "$4")/veronica.pid" > "$(dirname "$4")/pid-copy"
 exit 1
 `)
@@ -756,7 +835,6 @@ exit 1
 		t.Fatal("expected error when initial worker exits before ready")
 	}
 
-	cfgDir := filepath.Join(home, ".config", "veronica")
 	raw, err := os.ReadFile(filepath.Join(cfgDir, "pid-copy"))
 	if err != nil {
 		t.Fatalf("read pid copy: %v", err)
@@ -781,14 +859,48 @@ func TestRunSupervisorErrorsBeforeLoop(t *testing.T) {
 	})
 	t.Run("pidfile write failure", func(t *testing.T) {
 		dir := t.TempDir()
-		blocker := filepath.Join(dir, "blocker")
-		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-			t.Fatalf("WriteFile failed: %v", err)
+		cfgPath := filepath.Join(dir, "config.yaml")
+		writeSupervisorConfig(t, cfgPath, "127.0.0.1:0")
+		if err := os.Mkdir(filepath.Join(dir, "veronica.pid"), 0o700); err != nil {
+			t.Fatalf("create pidfile directory: %v", err)
 		}
-		if err := runSupervisor(filepath.Join(blocker, "config.yaml")); err == nil {
+		if err := runSupervisor(cfgPath); err == nil {
 			t.Fatal("expected error for pidfile write failure")
 		}
 	})
+	t.Run("config load failure", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("server: [\n"), 0o600); err != nil {
+			t.Fatalf("write invalid config: %v", err)
+		}
+		err := runSupervisor(cfgPath)
+		if err == nil || !strings.Contains(err.Error(), "failed to load config") {
+			t.Fatalf("runSupervisor error = %v, want config load error", err)
+		}
+	})
+	t.Run("listen failure", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeSupervisorConfig(t, cfgPath, "invalid-addr")
+		err := runSupervisor(cfgPath)
+		if err == nil || !strings.Contains(err.Error(), "failed to listen") {
+			t.Fatalf("runSupervisor error = %v, want listen error", err)
+		}
+	})
+}
+
+func TestDuplicateListenerFileErrors(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	if _, err := duplicateListenerFile(struct{ net.Listener }{ln}); err == nil {
+		t.Fatal("expected error for non-TCP listener")
+	}
+	if _, err := duplicateListenerFile(&net.TCPListener{}); err == nil {
+		t.Fatal("expected error for closed listener")
+	}
 }
 
 func TestSupervisorLoopUpgradeHandsOffAfterReady(t *testing.T) {

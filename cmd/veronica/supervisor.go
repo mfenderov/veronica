@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mfenderov/veronica/internal/config"
+	"github.com/mfenderov/veronica/internal/transport"
 )
 
 const (
@@ -179,6 +183,10 @@ func runSupervisor(cfgPath string) error {
 	if cfgPath == "" {
 		cfgPath, _ = defaultPaths()
 	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
 	signals := make(chan os.Signal, 4)
 	signal.Notify(signals, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -200,14 +208,41 @@ func runSupervisor(cfgPath string) error {
 		return err
 	}
 
+	ln, err := transport.ListenReusePort(cfg.Server.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", cfg.Server.Addr, err)
+	}
+	defer func() { _ = ln.Close() }()
+	listenerFile, err := duplicateListenerFile(ln)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = listenerFile.Close() }()
+
 	return runSupervisorLoop(supervisorConfig{
 		cfgPath:      cfgPath,
 		execPath:     execPath,
 		readyTimeout: supervisorReadyTimeout,
 		drainTimeout: supervisorDrainTimeout,
 		restartDelay: supervisorRestartDelay,
-		spawn:        spawnWorker,
+		spawn: func(cfgPath, execPath string) (*workerProc, error) {
+			return spawnWorker(cfgPath, execPath, listenerFile)
+		},
 	}, signals)
+}
+
+// duplicateListenerFile returns a duplicate of the supervisor-owned listener
+// for passing to workers. The duplicate stays open for the supervisor lifetime.
+func duplicateListenerFile(ln net.Listener) (*os.File, error) {
+	tcpLn, ok := ln.(*net.TCPListener)
+	if !ok {
+		return nil, fmt.Errorf("listener %T cannot be shared with workers", ln)
+	}
+	file, err := tcpLn.File()
+	if err != nil {
+		return nil, fmt.Errorf("duplicate listener: %w", err)
+	}
+	return file, nil
 }
 
 func runSupervisorLoop(cfg supervisorConfig, signals <-chan os.Signal) error {
@@ -506,7 +541,7 @@ func resolveExecutablePath(arg0 string, lookPath func(string) (string, error), a
 	return resolved, nil
 }
 
-func spawnWorker(cfgPath, execPath string) (*workerProc, error) {
+func spawnWorker(cfgPath, execPath string, listener *os.File) (*workerProc, error) {
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("create ready pipe: %w", err)
@@ -523,7 +558,12 @@ func spawnWorker(cfgPath, execPath string) (*workerProc, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = []*os.File{readyW}
-	cmd.Env = append(os.Environ(), readyFDEnv+"=3")
+	env := append(os.Environ(), readyFDEnv+"=3")
+	if listener != nil {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, listener)
+		env = append(env, listenerFDEnv+"=4")
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_ = readyR.Close()

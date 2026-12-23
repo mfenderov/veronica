@@ -35,8 +35,11 @@ import (
 // Version is the current release version of Veronica.
 var Version = "0.1.0"
 
-const readyFDEnv = "VERONICA_READY_FD"
-const workerDrainTimeout = 10 * time.Second
+const (
+	readyFDEnv         = "VERONICA_READY_FD"
+	listenerFDEnv      = "VERONICA_LISTENER_FD"
+	workerDrainTimeout = 10 * time.Second
+)
 
 type downstreamFactory struct {
 	tokenProvider domain.TokenProvider
@@ -47,7 +50,7 @@ func (f *downstreamFactory) CreateClient(ctx context.Context, cfg domain.ModuleC
 }
 
 func main() {
-	markReadyFDCloseOnExec()
+	markInheritedFDsCloseOnExec()
 	rootCmd := newRootCmd()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -203,14 +206,15 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 		return fmt.Errorf("failed to configure gateway handler: %w", err)
 	}
 
-	ln, err := transport.ListenReusePort(app.cfg.Server.Addr)
+	ln, err := workerListener(app.cfg.Server.Addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", app.cfg.Server.Addr, err)
 	}
 
+	tracker := newConnTracker()
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- upstream.ServeListener(ln, handler)
+		serveErr <- upstream.ServeListenerWithConnState(ln, handler, tracker.connState)
 	}()
 
 	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", app.cfg.Server.Addr)
@@ -225,9 +229,9 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 	case err := <-serveErr:
 		return err
 	case <-signals:
-		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr)
+		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr, tracker)
 	case <-watchParentLoss():
-		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr)
+		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr, tracker)
 	}
 }
 
@@ -247,19 +251,23 @@ func watchParentLoss() <-chan struct{} {
 	return lost
 }
 
-func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error) error {
+func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error, tracker *connTracker) error {
 	fmt.Println("\n[veronica] Shutting down...")
-	drainGateway(app, upstream, cancel)
 	_ = ln.Close()
 	<-serveErr
+	drainGateway(app, upstream, cancel, tracker)
 	return nil
 }
 
-func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) {
+func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, tracker *connTracker) {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), workerDrainTimeout)
 	defer shutdownCancel()
 
-	if err := upstream.Shutdown(shutdownCtx); err != nil {
+	upstream.CloseSSESessions()
+	if tracker != nil {
+		_ = tracker.waitIdle(shutdownCtx)
+	}
+	if err := upstream.Shutdown(shutdownCtx); err != nil && !errors.Is(err, net.ErrClosed) {
 		_ = upstream.Close()
 	}
 	for _, mod := range app.reg.ListModules() {
@@ -270,20 +278,51 @@ func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel co
 	cancel()
 }
 
-// markReadyFDCloseOnExec marks the supervisor readiness pipe close-on-exec
-// before the worker mounts modules. Child processes spawned by the worker
-// (for example stdio module servers) must not inherit the write end, or the
-// supervisor blocks waiting for EOF after the worker exits.
-func markReadyFDCloseOnExec() {
-	raw := os.Getenv(readyFDEnv)
+// workerListener returns the listening socket the worker serves HTTP on. A
+// supervised worker inherits the supervisor-owned shared socket via
+// VERONICA_LISTENER_FD; direct runs bind their own SO_REUSEPORT listener.
+func workerListener(addr string) (net.Listener, error) {
+	raw := os.Getenv(listenerFDEnv)
 	if raw == "" {
-		return
+		return transport.ListenReusePort(addr)
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", listenerFDEnv, err)
+	}
+	if fd < 3 {
+		return nil, fmt.Errorf("invalid %s: fd %d must be >= 3", listenerFDEnv, fd)
+	}
+	ln, err := transport.ListenerFromFD(fd)
+	if err != nil {
+		return nil, fmt.Errorf("inherit listener: %w", err)
+	}
+	return ln, nil
+}
+
+// markInheritedFDsCloseOnExec marks the supervisor readiness pipe and listener
+// close-on-exec before the worker mounts modules. Child processes spawned by
+// the worker (for example stdio module servers) must not inherit them, or the
+// supervisor blocks waiting for EOF after the worker exits and module children
+// keep the shared listening socket open past worker exit.
+func markInheritedFDsCloseOnExec() {
+	for _, env := range []string{readyFDEnv, listenerFDEnv} {
+		if fd, ok := inheritedFD(env); ok {
+			syscall.CloseOnExec(fd)
+		}
+	}
+}
+
+func inheritedFD(env string) (int, bool) {
+	raw := os.Getenv(env)
+	if raw == "" {
+		return 0, false
 	}
 	fd, err := strconv.Atoi(raw)
 	if err != nil || fd < 3 {
-		return
+		return 0, false
 	}
-	syscall.CloseOnExec(fd)
+	return fd, true
 }
 
 func notifyReady() error {

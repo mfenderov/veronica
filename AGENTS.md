@@ -66,41 +66,55 @@ else -> StreamableHTTP server. Every catalog rebuild calls
 transports on one port; `--stdio` serves one client over stdin/stdout.
 
 Process model (daemon mode): `veronica serve` is a supervisor process, not the
-HTTP server. It installs `signal.Notify` (SIGUSR2/SIGINT/SIGTERM, buffered
-channel), resolves the worker binary, acquires an exclusive non-blocking `flock`
-on `veronica.pid` beside the config file (default
-`~/.config/veronica/veronica.pid`, 0600), writes its PID, and holds the lock for
-its lifetime; on contention it returns `another supervisor is already running
-(pid N)` without spawning a worker, and releasing the lock removes the pidfile.
-It spawns a hidden worker (`veronica serve --worker --config <path>`) from the
-same binary resolved from its invocation path (`os.Args[0]`, symlinks not
-resolved, so the new binary must be installed at that path, e.g. a brew
-symlink), in its own process group (`Setpgid: true`), with two pipes: a ready
-pipe (`ExtraFiles` fd 3 + `VERONICA_READY_FD=3`; worker writes `ready\n` and
-closes the fd only after its listener is bound and serving) and a
-parent-liveness pipe passed as worker stdin (supervisor keeps the write end for
-the worker lifetime and closes it in the Wait goroutine; the worker watches
-stdin for EOF when `VERONICA_READY_FD` is set and runs the same graceful drain
-as SIGTERM). Force-kill signals the worker process group (`-pid` SIGKILL, also
-stopping module children); graceful stops send SIGTERM to the worker PID. Workers
-bind the configured address with `transport.ListenReusePort` (SO_REUSEPORT on
-unix, plain listener fallback on other platforms) and serve through
-`UpstreamServer.ServeListener`; `Close` and `Shutdown` stop the stored
-`http.Server`. On `SIGUSR2` the supervisor spawns a replacement worker, waits
-ready (60 s timeout), sends `SIGTERM` to the old worker, waits for it to exit
-(15 s drain timeout, then group SIGKILL with a 5 s wait), logs
+HTTP server. It loads the config (resolved default config path when `--config`
+is empty; load errors propagate), installs `signal.Notify`
+(SIGUSR2/SIGINT/SIGTERM, buffered channel), resolves the worker binary, acquires
+an exclusive non-blocking `flock` on `veronica.pid` beside the config file
+(default `~/.config/veronica/veronica.pid`, 0600), writes its PID, and holds the
+lock for its lifetime; on contention it returns `another supervisor is already
+running (pid N)` without spawning a worker, and releasing the lock removes the
+pidfile. Then it binds `Server.Addr` once with `transport.ListenReusePort`
+(SO_REUSEPORT on unix, plain listener fallback on other platforms) and owns that
+listening socket for its lifetime. It duplicates the socket with
+`TCPListener.File()` and keeps the parent file open until supervisor exit. It spawns a hidden worker (`veronica serve --worker --config
+<path>`) from the same binary resolved from its invocation path (`os.Args[0]`,
+symlinks not resolved, so the new binary must be installed at that path, e.g. a
+brew symlink), in its own process group (`Setpgid: true`), with: a ready pipe
+(`ExtraFiles[0]` fd 3 + `VERONICA_READY_FD=3`; worker writes `ready\n` and
+closes the fd only after its listener is serving), the shared listener duplicate
+(`ExtraFiles[1]` fd 4 + `VERONICA_LISTENER_FD=4`), and a parent-liveness pipe
+passed as worker stdin (supervisor keeps the write end for the worker lifetime
+and closes it in the Wait goroutine; the worker watches stdin for EOF when
+`VERONICA_READY_FD` is set and runs the same graceful drain as SIGTERM).
+Workers inherit the listener via `workerListener`/`transport.ListenerFromFD`
+(duplicates with `net.FileListener` and closes the original fd wrapper); a direct
+non-supervised run without `VERONICA_LISTENER_FD` falls back to
+`transport.ListenReusePort`. `markInheritedFDsCloseOnExec` marks both inherited
+fds close-on-exec before modules mount so stdio module children never inherit
+them. Force-kill signals the worker process group (`-pid` SIGKILL, also stopping
+module children); graceful stops send SIGTERM to the worker PID. Workers serve
+through `UpstreamServer.ServeListenerWithConnState`; `Close` and `Shutdown` stop
+the stored `http.Server`. On `SIGUSR2` the supervisor spawns a replacement
+worker, waits ready (60 s timeout), sends `SIGTERM` to the old worker, waits for
+it to exit (15 s drain timeout, then group SIGKILL with a 5 s wait), logs
 `[veronica] upgrade complete (worker pid N)`, and makes the new worker active.
 A failed replacement is killed and the old worker keeps serving. On
 `SIGINT`/`SIGTERM` the supervisor stops the active worker, releases the lock
-(removing the pidfile), and exits 0. All waits (`waitReady`, `waitDelay`,
-`waitExited`, `launchWorker`, `handoff`, `restartWorker`, `stopWorker`) are
-signal-aware: a shutdown signal during a ready wait or restart delay kills the
-pending worker, stops the active worker, and returns nil promptly; SIGUSR2
-during a wait is coalesced. Unexpected worker exit logs a warning and respawns
-after 1 s unless shutdown is pending. Worker drain closes legacy `/sse` sessions
-at drain start and lets in-flight HTTP/streamable requests finish for up to 10 s
-(`workerDrainTimeout`) before closing remaining connections. `serve --stdio`
-bypasses the supervisor entirely.
+(removing the pidfile), closes listener fds, and exits 0. All waits (`waitReady`,
+`waitDelay`, `waitExited`, `launchWorker`, `handoff`, `restartWorker`,
+`stopWorker`) are signal-aware: a shutdown signal during a ready wait or restart
+delay kills the pending worker, stops the active worker, and returns nil
+promptly; SIGUSR2 during a wait is coalesced. Unexpected worker exit logs a
+warning and respawns after 1 s unless shutdown is pending. Worker drain closes
+its listener duplicate first (the supervisor and new worker keep the shared
+socket open; pending accept-queue connections are served by the new worker with
+no RST/EOF), waits for the Serve loop to exit, closes legacy `/sse` sessions at
+drain start, then waits via `connTracker` until no accepted connection is
+`StateNew`/`StateActive` (up to 10 s `workerDrainTimeout`) before calling
+`http.Server.Shutdown`. This barrier avoids Go's `http.Server.Shutdown` dropping
+requests that are read on connections accepted just before shutdown started;
+accepted requests finish normally. `serve --stdio` bypasses the supervisor
+entirely.
 
 Layer import rules (enforced by `architecture_test.go` via `tools/goarch`):
 
@@ -128,15 +142,23 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   `registerMetaTools`, `populateDefaultModules`, gateway-auth wrapping
   (`buildGatewayHandler`), hidden `serve --worker` flag (`worker starting
   (version %s)` log line), `notifyReady` (writes `ready\n` to
-  `VERONICA_READY_FD`, rejects fd < 3), `serveHTTP`/`drainGateway` (SO_REUSEPORT
-  listener, readiness after serving starts, 10 s drain on SIGTERM or parent
-  stdin EOF via `watchParentLoss`).
-- `cmd/veronica/supervisor.go`: `runSupervisor`/`runSupervisorLoop` (worker spawn
-  with ready pipe + parent-liveness stdin pipe + own process group, pidfile
-  exclusive flock via `acquirePidLock`), signal-aware waits, `handoff` on
-  SIGUSR2, `restartWorker`, `stopWorker`/`killWorker`, group SIGKILL in
-  `spawnWorker`; `resolveWorkerExecPath`/`resolveExecutablePath` (`os.Args[0]`);
-  `pidLockHeld` liveness probe.
+  `VERONICA_READY_FD`, rejects fd < 3), `markInheritedFDsCloseOnExec` (both
+  ready and listener fds), `workerListener` (inherited `VERONICA_LISTENER_FD`
+  via `transport.ListenerFromFD`, fallback `transport.ListenReusePort`),
+  `serveHTTP`/`drainGateway`/`drainAndServeHTTP` (listener close first, wait
+  Serve loop, CloseSSESessions, connTracker idle barrier, 10 s drain on SIGTERM
+  or parent stdin EOF via `watchParentLoss`).
+- `cmd/veronica/conn_tracker.go`: `connTracker` tracks `http.ConnState` per
+  connection and reports when all accepted connections are idle/closed
+  (`waitIdle`), so drain delays `http.Server.Shutdown` until accepted requests
+  finish.
+- `cmd/veronica/supervisor.go`: `runSupervisor`/`runSupervisorLoop` (supervisor
+  owns `transport.ListenReusePort` listener, duplicates listener file, worker
+  spawn with ready pipe fd 3 + listener fd 4 + parent-liveness stdin pipe + own
+  process group, pidfile exclusive flock via `acquirePidLock`), signal-aware
+  waits, `handoff` on SIGUSR2, `restartWorker`, `stopWorker`/`killWorker`, group
+  SIGKILL in `spawnWorker`; `resolveWorkerExecPath`/`resolveExecutablePath`
+  (`os.Args[0]`); `pidLockHeld` liveness probe.
 - `cmd/veronica/upgrade.go`: `veronica upgrade` (reads pidfile respecting
   `--config`, verifies the pidfile flock is held via `pidLockHeld`, sends
   SIGUSR2 via injectable `signalProcess`, prints target PID; missing/stale
@@ -161,10 +183,12 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   (validates only, no connection), `Start/Stop/ListTools/CallTool`.
 - `internal/transport/upstream.go`: `UpstreamServer`, `RegisterCustomTool`, `syncTools`,
   `SetToolDiscovery` (hides/removes downstream tools from the MCP server when enabled),
-  `ServeListener`/`Shutdown`/`Close` (listener-based start and graceful drain).
+  `ServeListener`/`ServeListenerWithConnState`/`CloseSSESessions`/`Shutdown`/`Close`
+  (listener-based start, connection-state hook, and graceful drain).
 - `internal/transport/listener_unix.go` + `listener_other.go`: `ListenReusePort`
   (SO_REUSEADDR + SO_REUSEPORT via `net.ListenConfig.Control` on unix, plain
-  listener fallback on other platforms).
+  listener fallback on other platforms). `listener_fd.go`: `ListenerFromFD`
+  (duplicates inherited socket fd with `net.FileListener` and closes wrapper).
 - `internal/transport/auth.go`: `WithBearerAuth` (constant-time compare, `WWW-Authenticate: Bearer`).
 - `internal/transport/retry.go`: `RetryRoundTripper` + `DefaultRetryConfig`.
 - `internal/auth/`: `oauth.go` (OAuthManager: Get/EnsureValid/Refresh/StartInteractiveFlow,
@@ -366,23 +390,28 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   stdin EOF just like SIGTERM, so a killed supervisor does not leak module
   children. Workers run in their own process group (`Setpgid: true`); force
   kill uses `syscall.Kill(-pid, SIGKILL)` so stdio module children in the group
-  die too.
+  die too. Both inherited fds (ready pipe and shared listener) are marked
+  close-on-exec before module mount, so module children never keep them open.
 - Worker readiness contract: supervisor passes the pipe write end as
-  `ExtraFiles[0]` (fd 3) with `VERONICA_READY_FD=3`; the worker writes `ready\n`
-  and closes the fd after the SO_REUSEPORT listener is bound and serving.
-  `waitReady` waits for the ready-pipe reader to settle (`readyDone`) before
-  treating an immediate exit as failure, so a worker that signals ready and
-  exits is still accepted. A worker that exits before writing ready fails
-  readiness: the first worker makes the supervisor exit non-zero, while a
-  failed upgrade replacement is killed and the old worker keeps serving.
-  Change both sides together if this contract moves.
+  `ExtraFiles[0]` (fd 3) with `VERONICA_READY_FD=3` and the shared listener
+  duplicate as `ExtraFiles[1]` (fd 4) with `VERONICA_LISTENER_FD=4`; the worker
+  writes `ready\n` and closes the ready fd after its listener is serving (the
+  inherited shared listener or its own SO_REUSEPORT fallback). Closing a
+  worker's listener dup does not close the shared socket while the supervisor or
+  another worker still holds a duplicate, so pending accept-queue connections
+  are served by the new worker without RST/EOF. `waitReady` waits for the
+  ready-pipe reader to settle (`readyDone`) before treating an immediate exit as
+  failure, so a worker that signals ready and exits is still accepted. A worker
+  that exits before writing ready fails readiness: the first worker makes the
+  supervisor exit non-zero, while a failed upgrade replacement is killed and the
+  old worker keeps serving. Change both sides together if this contract moves.
 - `e2e/zero_downtime_e2e_test.go` builds a `v1` binary at a temp invocation
   path, starts a supervisor with a temp HOME/config on a free loopback port,
   installs a `v2` binary at that same path, hammers `POST /mcp` initialize
-  requests while running `veronica upgrade`, asserts zero refused requests,
-  the new worker logs `worker starting (version v2)`, old worker pid exits and
-  worker PID changes, exit 0 on SIGTERM, and pidfile removal. It is not parallel
-  (`t.Setenv("HOME")`).
+  requests while running `veronica upgrade`, asserts zero request errors
+  across the handoff, the new worker logs `worker starting (version v2)`, old
+  worker pid exits and worker PID changes, exit 0 on SIGTERM, and pidfile
+  removal. It is not parallel (`t.Setenv("HOME")`).
 - CI release quirk: `cog bump --auto` on main falls back to `--patch` when no
   feat/fix is detected, then pushes main + tag and dispatches `release.yml`, which
   requires HEAD to be exactly the tag.

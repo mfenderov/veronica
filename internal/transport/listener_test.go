@@ -6,12 +6,148 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/mfenderov/veronica/internal/registry"
 	"github.com/mfenderov/veronica/internal/transport"
 )
+
+func inheritedListenerFD(t *testing.T, ln net.Listener) int {
+	t.Helper()
+	tcpLn, ok := ln.(*net.TCPListener)
+	if !ok {
+		t.Fatalf("listener type = %T, want *net.TCPListener", ln)
+	}
+	file, err := tcpLn.File()
+	if err != nil {
+		t.Fatalf("listener File failed: %v", err)
+	}
+	fd, err := syscall.Dup(int(file.Fd()))
+	_ = file.Close()
+	if err != nil {
+		t.Fatalf("dup listener fd: %v", err)
+	}
+	return fd
+}
+
+func TestListenerFromFDInvalidFD(t *testing.T) {
+	t.Parallel()
+	for _, fd := range []int{-1, 0, 1, 2} {
+		if _, err := transport.ListenerFromFD(fd); err == nil {
+			t.Fatalf("ListenerFromFD(%d) expected error", fd)
+		}
+	}
+}
+
+func TestListenerFromFDServes(t *testing.T) {
+	t.Parallel()
+
+	original, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	t.Cleanup(func() { _ = original.Close() })
+	fd := inheritedListenerFD(t, original)
+
+	ln, err := transport.ListenerFromFD(fd)
+	if err != nil {
+		t.Fatalf("ListenerFromFD failed: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	upstream := transport.NewUpstreamServer(registry.New())
+	serveErr := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	go func() { serveErr <- upstream.ServeListener(ln, handler) }()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("GET via inherited listener failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+
+	if err := upstream.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("ServeListener returned %v, want nil after Close", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener did not return after Close")
+	}
+}
+
+func TestListenerFromFDCloseKeepsSharedSocketServing(t *testing.T) {
+	t.Parallel()
+
+	original, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	t.Cleanup(func() { _ = original.Close() })
+	fd := inheritedListenerFD(t, original)
+
+	inherited, err := transport.ListenerFromFD(fd)
+	if err != nil {
+		t.Fatalf("ListenerFromFD failed: %v", err)
+	}
+	if err := inherited.Close(); err != nil {
+		t.Fatalf("close inherited listener: %v", err)
+	}
+
+	upstream := transport.NewUpstreamServer(registry.New())
+	serveErr := make(chan error, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("shared"))
+	})
+	go func() { serveErr <- upstream.ServeListener(original, handler) }()
+
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Get("http://" + original.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("GET after closing inherited duplicate failed: %v", err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read body: %v", readErr)
+	}
+	if string(body) != "shared" {
+		t.Fatalf("body = %q, want %q", body, "shared")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := upstream.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("ServeListener returned %v, want nil after Shutdown", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener did not return after Shutdown")
+	}
+}
 
 func TestListenReusePortSameAddress(t *testing.T) {
 	t.Parallel()

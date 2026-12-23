@@ -266,8 +266,14 @@ func (u *UpstreamServer) StartWithHandler(addr string, handler http.Handler) err
 // the server so Shutdown/Close can stop it. A server closed via Shutdown or
 // Close returns nil.
 func (u *UpstreamServer) ServeListener(ln net.Listener, handler http.Handler) error {
+	return u.ServeListenerWithConnState(ln, handler, nil)
+}
+
+// ServeListenerWithConnState serves the gateway handler on the supplied
+// listener and reports connection state transitions to connState when set.
+func (u *UpstreamServer) ServeListenerWithConnState(ln net.Listener, handler http.Handler, connState func(net.Conn, http.ConnState)) error {
 	u.mu.Lock()
-	u.httpServer = &http.Server{Handler: handler}
+	u.httpServer = &http.Server{Handler: handler, ConnState: connState}
 	srv := u.httpServer
 	u.mu.Unlock()
 
@@ -278,13 +284,18 @@ func (u *UpstreamServer) ServeListener(ln net.Listener, handler http.Handler) er
 	return err
 }
 
+// CloseSSESessions terminates active legacy SSE sessions without stopping HTTP serving.
+func (u *UpstreamServer) CloseSSESessions() {
+	u.sseServer.CloseSessions()
+}
+
 // Close force-closes the HTTP server and active SSE sessions.
 func (u *UpstreamServer) Close() error {
 	u.mu.RLock()
 	srv := u.httpServer
 	u.mu.RUnlock()
 
-	u.sseServer.CloseSessions()
+	u.CloseSSESessions()
 	if srv != nil {
 		return srv.Close()
 	}
@@ -302,7 +313,7 @@ func (u *UpstreamServer) Shutdown(ctx context.Context) error {
 	srv := u.httpServer
 	u.mu.RUnlock()
 
-	u.sseServer.CloseSessions()
+	u.CloseSSESessions()
 	if srv != nil {
 		return srv.Shutdown(ctx)
 	}
