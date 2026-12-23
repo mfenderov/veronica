@@ -144,6 +144,22 @@ Veronica equips connected AI agents with tools to manage their own tool environm
 | `veronica_reauth_module` | Force immediate OAuth token renewal and header injection | `name` |
 | `veronica_status` | Gateway health, memory footprint, uptime, active tool counts | None |
 
+### Tool Discovery Mode
+
+Set `server.tool_discovery: true` in `config.yaml` to replace the downstream
+`tools/list` catalog with two discovery meta-tools. This keeps every harness's
+context small while all mounted tools stay reachable on demand:
+
+| Meta-Tool | Purpose | Parameters |
+| :--- | :--- | :--- |
+| `veronica_search_tools` | Search active tools by intent or keywords; returns matches with full input schemas | `query` (required), `limit` (default 5, max 20) |
+| `veronica_call_tool` | Execute a tool found by search by its exact name | `name`, `arguments` |
+
+Flow: `veronica_search_tools {"query": "search slack messages"}` returns
+`slack_search_public` with its schema, then
+`veronica_call_tool {"name": "slack_search_public", "arguments": {...}}` runs it.
+The mode is off by default; when off, all downstream tools are listed directly.
+
 ---
 
 ## CLI Usage
