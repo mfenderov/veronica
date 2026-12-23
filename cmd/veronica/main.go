@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,9 @@ import (
 
 // Version is the current release version of Veronica.
 var Version = "0.1.0"
+
+const readyFDEnv = "VERONICA_READY_FD"
+const workerDrainTimeout = 10 * time.Second
 
 type downstreamFactory struct {
 	tokenProvider domain.TokenProvider
@@ -136,6 +140,7 @@ func setupApp(cfgPath string) (*appContext, error) {
 func newServeCmd() *cobra.Command {
 	var cfgPath string
 	var stdioMode bool
+	var workerMode bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -152,6 +157,8 @@ func newServeCmd() *cobra.Command {
 
 	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "path to config file (default: ~/.config/veronica/config.yaml)")
 	cmd.Flags().BoolVar(&stdioMode, "stdio", false, "run MCP gateway over stdio instead of HTTP/SSE")
+	cmd.Flags().BoolVar(&workerMode, "worker", false, "run as an internal worker process")
+	_ = cmd.Flags().MarkHidden("worker")
 	return cmd
 }
 
@@ -171,18 +178,86 @@ func runServer(app *appContext, stdioMode bool) error {
 	if stdioMode {
 		return upstream.ServeStdio()
 	}
-	return runHTTPServer(upstream, app.cfg.Server, cancel)
+	return runHTTPServer(app, upstream, cancel)
 }
 
-func runHTTPServer(upstream *transport.UpstreamServer, cfg config.ServerConfig, cancel context.CancelFunc) error {
-	handler, err := buildGatewayHandler(upstream, cfg)
+func runHTTPServer(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) error {
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
+	return serveHTTP(app, upstream, cancel, sigChan)
+}
+
+func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, signals <-chan os.Signal) error {
+	handler, err := buildGatewayHandler(upstream, app.cfg.Server)
 	if err != nil {
 		return fmt.Errorf("failed to configure gateway handler: %w", err)
 	}
 
-	setupGracefulShutdown(upstream, cancel)
-	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", cfg.Addr)
-	return upstream.StartWithHandler(cfg.Addr, handler)
+	ln, err := transport.ListenReusePort(app.cfg.Server.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", app.cfg.Server.Addr, err)
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- upstream.ServeListener(ln, handler)
+	}()
+
+	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", app.cfg.Server.Addr)
+	if err := notifyReady(); err != nil {
+		_ = upstream.Close()
+		_ = ln.Close()
+		<-serveErr
+		return fmt.Errorf("failed to signal readiness: %w", err)
+	}
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-signals:
+		fmt.Println("\n[veronica] Shutting down...")
+		drainGateway(app, upstream, cancel)
+		_ = ln.Close()
+		<-serveErr
+		return nil
+	}
+}
+
+func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), workerDrainTimeout)
+	defer shutdownCancel()
+
+	if err := upstream.Shutdown(shutdownCtx); err != nil {
+		_ = upstream.Close()
+	}
+	for _, mod := range app.reg.ListModules() {
+		if downstream := app.reg.GetClient(mod.Name); downstream != nil {
+			_ = downstream.Stop(shutdownCtx)
+		}
+	}
+	cancel()
+}
+
+func notifyReady() error {
+	raw := os.Getenv(readyFDEnv)
+	if raw == "" {
+		return nil
+	}
+	fd, err := strconv.Atoi(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", readyFDEnv, err)
+	}
+	f := os.NewFile(uintptr(fd), "ready-pipe")
+	if f == nil {
+		return fmt.Errorf("invalid ready fd %d", fd)
+	}
+	_, writeErr := f.WriteString("ready\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 func buildGatewayHandler(upstream *transport.UpstreamServer, cfg config.ServerConfig) (http.Handler, error) {
@@ -211,18 +286,6 @@ func startSupervisor(ctx context.Context, handler *meta.Handler, cfg meta.Superv
 		_ = sup.Run(ctx)
 	}()
 	return sup
-}
-
-func setupGracefulShutdown(upstream *transport.UpstreamServer, cancel context.CancelFunc) {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		fmt.Println("\n[veronica] Shutting down...")
-		_ = upstream.Shutdown(context.Background())
-		cancel()
-	}()
 }
 
 func enabledModule(modCfg domain.ModuleConfig) bool {
