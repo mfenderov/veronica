@@ -147,6 +147,9 @@ func newServeCmd() *cobra.Command {
 		Short: "Start the Veronica MCP gateway server",
 		Long:  "Start the Veronica MCP gateway server in HTTP/SSE daemon mode (default) or stdio mode for direct client integration.",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !stdioMode && !workerMode {
+				return runSupervisor(cfgPath)
+			}
 			app, err := setupApp(cfgPath)
 			if err != nil {
 				return err
