@@ -146,9 +146,10 @@ Veronica equips connected AI agents with tools to manage their own tool environm
 
 ### Tool Discovery Mode
 
-Set `server.tool_discovery: true` in `config.yaml` to replace the downstream
-`tools/list` catalog with two discovery meta-tools. This keeps every harness's
-context small while all mounted tools stay reachable on demand:
+Set `server.tool_discovery: true` in `config.yaml` to hide the downstream
+`tools/list` entries. The existing `veronica_*` meta-tools stay visible
+alongside two new discovery meta-tools (11 tools total). This keeps every
+harness's context small while all mounted tools stay reachable on demand:
 
 | Meta-Tool | Purpose | Parameters |
 | :--- | :--- | :--- |
@@ -472,6 +473,9 @@ server:
   # Optional allowlist for dynamically deployed stdio commands.
   # Empty (default) preserves current local behavior.
   # allowed_commands: [/opt/homebrew/bin/mark42-server]
+  # Opt-in tool discovery: list only the 11 veronica_* meta-tools and find
+  # downstream tools through veronica_search_tools / veronica_call_tool.
+  # tool_discovery: true
 
 modules:
   # Local stdio MCP

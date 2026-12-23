@@ -149,7 +149,7 @@ func (u *UpstreamServer) registerCustomToolsLocked() {
 }
 
 func (u *UpstreamServer) registerDownstreamToolsLocked() {
-	next := make(map[string]struct{}, len(u.downstreamTools))
+	var next map[string]struct{}
 	if !u.toolDiscovery {
 		next = u.addDownstreamToolsLocked()
 	}

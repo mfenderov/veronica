@@ -14,9 +14,10 @@ import (
 )
 
 type discoveryClient struct {
-	tools  []domain.Tool
-	called []domain.ToolCall
-	err    error
+	tools   []domain.Tool
+	called  []domain.ToolCall
+	err     error
+	isError bool
 }
 
 func (c *discoveryClient) Start(context.Context) error { return nil }
@@ -31,6 +32,7 @@ func (c *discoveryClient) CallTool(_ context.Context, call domain.ToolCall) (dom
 	}
 	return domain.ToolResult{
 		Content: []domain.ToolContent{{Type: "text", Text: "called " + call.ToolName}},
+		IsError: c.isError,
 	}, nil
 }
 func (c *discoveryClient) Status() domain.ModuleStatus { return domain.StatusActive }
@@ -181,6 +183,15 @@ func TestSearchTools_DefaultAndMaxLimit(t *testing.T) {
 	if len(res.Tools) != 2 || res.Total != 25 {
 		t.Fatalf("expected limit 2 with total 25, got len=%d total=%d", len(res.Tools), res.Total)
 	}
+
+	res, err = h.SearchTools(t.Context(), "search", -3)
+	if err != nil {
+		t.Fatalf("SearchTools failed: %v", err)
+	}
+	if len(res.Tools) != meta.DefaultSearchLimit || res.Total != 25 {
+		t.Fatalf("expected negative limit to fall back to default %d with total 25, got len=%d total=%d",
+			meta.DefaultSearchLimit, len(res.Tools), res.Total)
+	}
 }
 
 func TestSearchTools_EmptyCatalogAndNoMatches(t *testing.T) {
@@ -210,6 +221,14 @@ func TestSearchTools_EmptyCatalogAndNoMatches(t *testing.T) {
 	}
 	if res.Total != 0 || len(res.Tools) != 0 {
 		t.Fatalf("expected stopword-only query to match nothing, got %+v", res)
+	}
+
+	res, err = h.SearchTools(t.Context(), "!!!", 5)
+	if err != nil {
+		t.Fatalf("punctuation-only SearchTools failed: %v", err)
+	}
+	if res.Total != 0 || res.Tools == nil || len(res.Tools) != 0 {
+		t.Fatalf("expected empty non-nil tools and total 0 for punctuation-only query, got %+v", res)
 	}
 }
 
@@ -315,5 +334,34 @@ func TestInvokeTool_Errors(t *testing.T) {
 	_, err := h.InvokeTool(t.Context(), "missing_tool", nil)
 	if !errors.Is(err, domain.ErrToolNotFound) {
 		t.Fatalf("expected ErrToolNotFound, got %v", err)
+	}
+}
+
+func TestInvokeTool_PassesThroughDownstreamIsError(t *testing.T) {
+	t.Parallel()
+	reg := registry.New()
+	client := registerModule(t, reg, "broken", domain.Tool{Name: "run", Description: "run"})
+	client.isError = true
+	h := meta.NewHandler(reg, nil, nil)
+
+	res, err := h.InvokeTool(t.Context(), "broken_run", nil)
+	if err != nil {
+		t.Fatalf("InvokeTool failed: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("expected downstream IsError result to pass through, got %+v", res)
+	}
+}
+
+func TestInvokeTool_PropagatesDownstreamError(t *testing.T) {
+	t.Parallel()
+	reg := registry.New()
+	client := registerModule(t, reg, "broken", domain.Tool{Name: "run", Description: "run"})
+	boom := errors.New("boom")
+	client.err = boom
+	h := meta.NewHandler(reg, nil, nil)
+
+	if _, err := h.InvokeTool(t.Context(), "broken_run", nil); !errors.Is(err, boom) {
+		t.Fatalf("expected downstream error %v, got %v", boom, err)
 	}
 }

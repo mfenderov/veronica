@@ -108,10 +108,12 @@ BM25 (`k1=1.2`, `b=0.75`) over the N active tools:
 
 ### 5.5 In-memory index cache
 
-The tokenized documents, document lengths, and term document frequencies are
-built lazily on the first search and reused. `meta.Handler` invalidates the
-cache through the registry's `OnToolsChanged` listener, which fires on every
-catalog rebuild (deploy, recall, toggle, restart, error registration).
+The cached snapshot holds the tokenized documents and document lengths. It is
+built lazily on the first search and reused; term document frequencies are
+computed per query against the cached snapshot, because prefix matching makes
+them query-term dependent. `meta.Handler` invalidates the cache through the
+registry's `OnToolsChanged` listener, which fires on every catalog rebuild
+(deploy, recall, toggle, restart, error registration).
 
 Cache access is concurrency-safe: one `sync.RWMutex` guards an immutable
 snapshot. A search takes the read lock; if the snapshot is empty it builds once

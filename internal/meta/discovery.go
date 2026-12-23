@@ -73,6 +73,8 @@ func (h *Handler) clearSearchIndex() {
 }
 
 // searchSnapshot returns the cached index, building it from the live catalog on first use.
+// A search that races a catalog change may briefly reuse the pre-change snapshot;
+// the registry's change listener clears the cache for later calls.
 func (h *Handler) searchSnapshot() *toolIndex {
 	h.searchMu.RLock()
 	index := h.searchIndex
