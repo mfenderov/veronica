@@ -26,6 +26,25 @@ func TestToMCPContentUsesNativePassthrough(t *testing.T) {
 	}
 }
 
+func TestToMCPContentPrefersNativeOverRaw(t *testing.T) {
+	t.Parallel()
+
+	content := domain.ToolContent{
+		Type:   domain.ContentTypeText,
+		Text:   "raw text",
+		Raw:    []byte(`{"type":"text","text":"raw text"}`),
+		Native: mcp.TextContent{Type: "text", Text: "native"},
+	}
+	back := toMCPContent(content)
+	text, ok := back.(mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected mcp.TextContent, got %T", back)
+	}
+	if text.Text != "native" {
+		t.Fatalf("expected native content to win over Raw, got %q", text.Text)
+	}
+}
+
 func TestToMCPContentFallsBackWhenNativeWrongType(t *testing.T) {
 	t.Parallel()
 
