@@ -31,6 +31,9 @@ type Handler struct {
 	// module summaries can expose it to clients like the TUI.
 	watchMu sync.Mutex
 	watch   map[string]watchRecord
+	// searchMu guards the lazily built tool index, invalidated on catalog changes.
+	searchMu    sync.RWMutex
+	searchIndex *toolIndex
 }
 
 // watchRecord is the binary watch state of one module: the fingerprint its running
@@ -42,13 +45,15 @@ type watchRecord struct {
 
 // NewHandler creates a new Handler with the given registry, auth store, and client factory.
 func NewHandler(reg *registry.Registry, store domain.AuthStore, factory ClientFactory) *Handler {
-	return &Handler{
+	h := &Handler{
 		registry:  reg,
 		authStore: store,
 		factory:   factory,
 		startedAt: time.Now(),
 		watch:     make(map[string]watchRecord),
 	}
+	reg.OnToolsChanged(h.clearSearchIndex)
+	return h
 }
 
 // watchState reports the recorded binary watch state for a module and whether one
