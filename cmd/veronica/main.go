@@ -71,6 +71,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.Flags().StringVarP(&endpoint, "endpoint", "e", "http://localhost:9090/sse", "Veronica gateway SSE endpoint URL")
 
 	rootCmd.AddCommand(newServeCmd())
+	rootCmd.AddCommand(newUpgradeCmd())
 	rootCmd.AddCommand(newListCmd())
 	rootCmd.AddCommand(newVersionCmd())
 	rootCmd.AddCommand(newTUICmd())
