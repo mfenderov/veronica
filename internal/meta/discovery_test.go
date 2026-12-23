@@ -37,7 +37,7 @@ func (c *discoveryClient) CallTool(_ context.Context, call domain.ToolCall) (dom
 }
 func (c *discoveryClient) Status() domain.ModuleStatus { return domain.StatusActive }
 
-func registerModule(t *testing.T, reg *registry.Registry, name string, tools ...domain.Tool) *discoveryClient {
+func registerModule(t testing.TB, reg *registry.Registry, name string, tools ...domain.Tool) *discoveryClient {
 	t.Helper()
 	client := &discoveryClient{tools: tools}
 	mod := domain.NewModule(domain.ModuleConfig{
