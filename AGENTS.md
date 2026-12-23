@@ -32,8 +32,10 @@ cog check --from-latest-tag  # Conventional Commits check (cog.toml: tag_prefix 
 Runtime CLI (`cmd/veronica/main.go`, `service.go`):
 
 ```bash
-veronica serve                                   # daemon on 127.0.0.1:9090 (loopback by default)
+veronica serve                                   # supervisor daemon on 127.0.0.1:9090 (loopback by default)
 veronica serve --config ~/.config/veronica/config.yaml
+veronica upgrade                                 # SIGUSR2 handoff to current binary (needs running supervisor + pidfile)
+veronica upgrade --config <path>                 # uses <config dir>/veronica.pid
 veronica serve --stdio                           # single-client stdio mode, no TCP (quiet: suppresses mount logs)
 veronica tui                                     # Bubble Tea dashboard (default endpoint http://localhost:9090/sse)
 veronica tui --endpoint http://localhost:9090/sse
@@ -63,6 +65,26 @@ else -> StreamableHTTP server. Every catalog rebuild calls
 `SendNotificationToAllClients(tools/list_changed)`. Daemon mode serves both HTTP
 transports on one port; `--stdio` serves one client over stdin/stdout.
 
+Process model (daemon mode): `veronica serve` is a supervisor process, not the
+HTTP server. It writes `veronica.pid` beside the config file (default
+`~/.config/veronica/veronica.pid`, 0600), spawns a hidden worker
+(`veronica serve --worker --config <path>`) with the same binary resolved from
+its invocation path, and monitors it. The supervisor creates an `os.Pipe` per
+worker: the write end is `ExtraFiles` fd 3 and the child gets
+`VERONICA_READY_FD=3`; the worker writes `ready\n` and closes the fd only after
+its listener is bound and serving. Workers bind the configured address with
+`transport.ListenReusePort` (SO_REUSEPORT on unix, plain listener fallback on
+other platforms) and serve through `UpstreamServer.ServeListener`; `Close` and
+`Shutdown` stop the stored `http.Server`. On `SIGUSR2` the supervisor spawns a
+replacement worker, waits ready (60 s timeout), sends `SIGTERM` to the old
+worker, waits for it to exit (15 s supervisor timeout, worker drains via
+`http.Server.Shutdown` with a 10 s grace), logs
+`[veronica] upgrade complete (worker pid N)`, and makes the new worker active.
+A failed replacement is killed and the old worker keeps serving. On
+`SIGINT`/`SIGTERM` the supervisor stops the active worker, removes the pidfile,
+and exits 0. Unexpected worker exit logs a warning and respawns after 1 s.
+`serve --stdio` bypasses the supervisor entirely.
+
 Layer import rules (enforced by `architecture_test.go` via `tools/goarch`):
 
 | Layer (`goarch.Layer`) | Path | May only import |
@@ -83,11 +105,18 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
 
 ## Code organization
 
-- `cmd/veronica/main.go`: Cobra root (`serve/list/version/tui/doctor/install-service`),
+- `cmd/veronica/main.go`: Cobra root (`serve/upgrade/list/version/tui/doctor/install-service`),
   `setupApp`, `mountAllModules/mountSingleModule` (`mountAllModules` mounts enabled
   modules concurrently via `sync.WaitGroup.Go` and logs sorted module outcomes),
   `registerMetaTools`, `populateDefaultModules`, gateway-auth wrapping
-  (`buildGatewayHandler`).
+  (`buildGatewayHandler`), hidden `serve --worker` flag, `notifyReady` (writes
+  `ready\n` to `VERONICA_READY_FD`), `serveHTTP`/`drainGateway` (SO_REUSEPORT
+  listener, readiness after serving starts, 10 s drain on SIGTERM).
+- `cmd/veronica/supervisor.go`: `runSupervisor`/`runSupervisorLoop` (worker spawn
+  with ready pipe + fd 3 env, pidfile lifecycle), `handoff` on SIGUSR2,
+  `restartWorker`, `stopWorker`/`killWorker`, `resolveWorkerExecPath`.
+- `cmd/veronica/upgrade.go`: `veronica upgrade` (reads pidfile respecting
+  `--config`, sends SIGUSR2 via injectable `signalProcess`, prints target PID).
 - `cmd/veronica/service.go`: `install-service` rendering (`renderSystemdUnit`,
   `renderLaunchAgent`), `quotePath`, `serviceFilePath` (linux
   `~/.config/systemd/user/veronica.service`, darwin
@@ -106,7 +135,11 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
 - `internal/transport/downstream.go`: `DownstreamAdapter`, `NewDownstreamClient`
   (validates only, no connection), `Start/Stop/ListTools/CallTool`.
 - `internal/transport/upstream.go`: `UpstreamServer`, `RegisterCustomTool`, `syncTools`,
-  `SetToolDiscovery` (hides/removes downstream tools from the MCP server when enabled).
+  `SetToolDiscovery` (hides/removes downstream tools from the MCP server when enabled),
+  `ServeListener`/`Shutdown`/`Close` (listener-based start and graceful drain).
+- `internal/transport/listener_unix.go` + `listener_other.go`: `ListenReusePort`
+  (SO_REUSEADDR + SO_REUSEPORT via `net.ListenConfig.Control` on unix, plain
+  listener fallback on other platforms).
 - `internal/transport/auth.go`: `WithBearerAuth` (constant-time compare, `WWW-Authenticate: Bearer`).
 - `internal/transport/retry.go`: `RetryRoundTripper` + `DefaultRetryConfig`.
 - `internal/auth/`: `oauth.go` (OAuthManager: Get/EnsureValid/Refresh/StartInteractiveFlow,
@@ -293,6 +326,21 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   it reports config/credential problems but cannot probe unmounted modules' liveness.
 - `install-service` on unsupported `GOOS` errors; systemd unit embeds current `$PATH`
   at install time (`Environment=PATH=...`, `Restart=on-failure RestartSec=2`).
+- `veronica upgrade` only works when the running daemon is a supervisor (the
+  current process model). A daemon started by an older single-process binary has
+  no pidfile and cannot hand off; run one normal service restart after upgrading
+  to migrate. Missing/stale/invalid pidfile returns a clear error. `serve --stdio`
+  bypasses the supervisor and writes no pidfile.
+- Worker readiness contract: supervisor passes the pipe write end as
+  `ExtraFiles[0]` (fd 3) with `VERONICA_READY_FD=3`; the worker writes `ready\n`
+  and closes the fd after the SO_REUSEPORT listener is bound and serving. A
+  worker that exits before writing ready fails readiness: the first worker makes
+  the supervisor exit non-zero, while a failed upgrade replacement is killed and
+  the old worker keeps serving. Change both sides together if this contract moves.
+- `e2e/zero_downtime_e2e_test.go` builds the real binary, starts a supervisor with
+  a temp HOME/config on a free loopback port, hammers `POST /mcp` initialize
+  requests while running `veronica upgrade`, and asserts zero refused requests,
+  exit 0 on SIGTERM, and pidfile removal. It is not parallel (`t.Setenv("HOME")`).
 - CI release quirk: `cog bump --auto` on main falls back to `--patch` when no
   feat/fix is detected, then pushes main + tag and dispatches `release.yml`, which
   requires HEAD to be exactly the tag.

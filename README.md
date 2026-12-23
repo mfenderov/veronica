@@ -172,6 +172,9 @@ veronica serve
 # Start with a custom configuration file path
 veronica serve --config ~/.config/veronica/config.yaml
 
+# Hand off the running gateway to the current binary with zero refused connections
+veronica upgrade
+
 # Run directly as a stdio MCP server (for single-client subprocess mode)
 veronica serve --stdio
 
@@ -206,6 +209,30 @@ veronica install-service --uninstall # stop, disable and remove it
 ```
 
 Uses `~/.config/veronica/config.yaml` unless `--config` points elsewhere. The unit restarts the gateway on failure.
+
+### Zero-downtime upgrades
+
+In daemon mode, `veronica serve` is a stable supervisor. It runs the gateway as a
+worker process that binds the listen address with `SO_REUSEPORT`, so a replacement
+worker can bind the same port while the old worker keeps serving.
+
+After installing a new binary, run:
+
+```bash
+veronica upgrade
+```
+
+The command reads the supervisor PID from `veronica.pid` beside the config file
+(default `~/.config/veronica/veronica.pid`) and sends `SIGUSR2`. The supervisor
+starts a replacement worker from the current binary, waits until it is ready, then
+sends `SIGTERM` to the old worker. The old worker stops accepting connections,
+drains in-flight requests for up to 10 seconds, then exits. Long-lived SSE sessions
+get the same 10-second grace period and reconnect to the new worker. If the
+replacement worker fails to start, the old worker keeps serving.
+
+The first install of this version needs one normal service restart to replace the
+old single-process daemon with a supervisor. `veronica serve --stdio` bypasses the
+supervisor and stays a single process.
 
 ### First-run prerequisites
 
