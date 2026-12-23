@@ -163,6 +163,7 @@ func runServer(app *appContext, stdioMode bool) error {
 	startSupervisor(ctx, app.metaHandler, meta.DefaultSupervisorConfig())
 
 	upstream := transport.NewUpstreamServer(app.reg)
+	upstream.SetToolDiscovery(app.cfg.Server.ToolDiscovery)
 	registerMetaTools(upstream, app.metaHandler, app.cfg, app.cfgPath)
 
 	if stdioMode {
@@ -280,6 +281,99 @@ func registerMetaTools(upstream *transport.UpstreamServer, h *meta.Handler, cfg 
 	registerReauthModuleTool(upstream, h)
 	registerRestartDaemonTool(upstream, h)
 	registerTracesTool(upstream, h)
+	if cfg.Server.ToolDiscovery {
+		registerSearchToolsTool(upstream, h)
+		registerCallToolTool(upstream, h)
+	}
+}
+
+func registerSearchToolsTool(upstream *transport.UpstreamServer, h *meta.Handler) {
+	upstream.RegisterCustomTool(
+		domain.Tool{
+			Name:        "veronica_search_tools",
+			Description: "Search the tool catalog by intent or keywords. Returns matching tools with their exact names, descriptions, and input schemas. Use this first when the capability you need is not among your visible tools, then run the match with veronica_call_tool.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "What you want to do, as keywords or a short natural-language phrase",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of tools to return (default 5, max 20)",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+		func(ctx context.Context, args any) (domain.ToolResult, error) {
+			return handleSearchTools(ctx, h, args)
+		},
+	)
+}
+
+func handleSearchTools(ctx context.Context, h *meta.Handler, args any) (domain.ToolResult, error) {
+	var p struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+	b, _ := json.Marshal(args)
+	_ = json.Unmarshal(b, &p)
+
+	res, err := h.SearchTools(ctx, p.Query, p.Limit)
+	if err != nil {
+		return transport.ResultError(err), nil
+	}
+	return transport.ResultJSON(res), nil
+}
+
+func registerCallToolTool(upstream *transport.UpstreamServer, h *meta.Handler) {
+	upstream.RegisterCustomTool(
+		domain.Tool{
+			Name:        "veronica_call_tool",
+			Description: "Execute a tool discovered with veronica_search_tools by its exact name, passing the arguments object that matches its input schema. Returns the tool's result unchanged. Use veronica_search_tools if you do not know the exact name.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Exact tool name as returned by veronica_search_tools (for example slack_search_public)",
+					},
+					"arguments": map[string]any{
+						"type":        "object",
+						"description": "Arguments for the tool, matching its inputSchema",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		func(ctx context.Context, args any) (domain.ToolResult, error) {
+			return handleCallTool(ctx, h, args)
+		},
+	)
+}
+
+func handleCallTool(ctx context.Context, h *meta.Handler, args any) (domain.ToolResult, error) {
+	var p struct {
+		Name      string `json:"name"`
+		Arguments any    `json:"arguments"`
+	}
+	b, _ := json.Marshal(args)
+	_ = json.Unmarshal(b, &p)
+
+	res, err := h.InvokeTool(ctx, p.Name, p.Arguments)
+	if err != nil {
+		return transport.ResultError(toolCallError(err, p.Name)), nil
+	}
+	return res, nil
+}
+
+func toolCallError(err error, name string) error {
+	if errors.Is(err, domain.ErrToolNotFound) {
+		return fmt.Errorf("tool %q not found; call veronica_search_tools to find the exact name", name)
+	}
+	return err
 }
 
 func registerTracesTool(upstream *transport.UpstreamServer, h *meta.Handler) {

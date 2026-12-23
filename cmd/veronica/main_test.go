@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	mcpclient "github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mfenderov/veronica/internal/auth"
 	"github.com/mfenderov/veronica/internal/config"
 	"github.com/mfenderov/veronica/internal/domain"
@@ -861,5 +864,177 @@ func TestInstallHint(t *testing.T) {
 	}
 	if installHint("some-random-binary") != "" {
 		t.Fatalf("expected no install hint for an unknown command, got: %q", installHint("some-random-binary"))
+	}
+}
+
+type cmdStubClient struct {
+	tools []domain.Tool
+}
+
+func (s *cmdStubClient) Start(context.Context) error { return nil }
+func (s *cmdStubClient) Stop(context.Context) error  { return nil }
+func (s *cmdStubClient) ListTools(context.Context) ([]domain.Tool, error) {
+	return s.tools, nil
+}
+func (s *cmdStubClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return domain.ToolResult{Content: []domain.ToolContent{{Type: "text", Text: "stub result"}}}, nil
+}
+func (s *cmdStubClient) Status() domain.ModuleStatus { return domain.StatusActive }
+
+func TestHandleSearchTools(t *testing.T) {
+	t.Parallel()
+	reg := registry.New()
+	mod := domain.NewModule(domain.ModuleConfig{Name: "slack", Transport: domain.TransportStdio, Command: "/bin/slack"})
+	if err := reg.Register(mod, &cmdStubClient{tools: []domain.Tool{
+		{Name: "search_public", Description: "Searches Slack messages"},
+	}}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	h := meta.NewHandler(reg, nil, nil)
+
+	res, err := handleSearchTools(t.Context(), h, map[string]any{"query": "slack messages", "limit": 3})
+	if err != nil {
+		t.Fatalf("handleSearchTools failed: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error result: %+v", res)
+	}
+	var out meta.ToolSearchResult
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	if out.Total != 1 || len(out.Tools) != 1 || out.Tools[0].Name != "slack_search_public" {
+		t.Fatalf("unexpected search payload: %+v", out)
+	}
+
+	errRes, err := handleSearchTools(t.Context(), h, map[string]any{"query": "  "})
+	if err != nil {
+		t.Fatalf("handleSearchTools failed: %v", err)
+	}
+	if !errRes.IsError {
+		t.Fatal("expected error result for empty query")
+	}
+}
+
+func TestHandleCallTool(t *testing.T) {
+	t.Parallel()
+	reg := registry.New()
+	mod := domain.NewModule(domain.ModuleConfig{Name: "slack", Transport: domain.TransportStdio, Command: "/bin/slack"})
+	if err := reg.Register(mod, &cmdStubClient{tools: []domain.Tool{
+		{Name: "search_public", Description: "Searches Slack messages"},
+	}}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	h := meta.NewHandler(reg, nil, nil)
+
+	res, err := handleCallTool(t.Context(), h, map[string]any{
+		"name":      "slack_search_public",
+		"arguments": map[string]any{"query": "x"},
+	})
+	if err != nil {
+		t.Fatalf("handleCallTool failed: %v", err)
+	}
+	if res.IsError || len(res.Content) == 0 || res.Content[0].Text != "stub result" {
+		t.Fatalf("unexpected call result: %+v", res)
+	}
+
+	missing, err := handleCallTool(t.Context(), h, map[string]any{"name": "nope_tool"})
+	if err != nil {
+		t.Fatalf("handleCallTool failed: %v", err)
+	}
+	if !missing.IsError || len(missing.Content) == 0 || !strings.Contains(missing.Content[0].Text, "veronica_search_tools") {
+		t.Fatalf("expected error result pointing at veronica_search_tools, got %+v", missing)
+	}
+
+	empty, err := handleCallTool(t.Context(), h, map[string]any{"name": " "})
+	if err != nil {
+		t.Fatalf("handleCallTool failed: %v", err)
+	}
+	if !empty.IsError {
+		t.Fatalf("expected error result for empty name, got %+v", empty)
+	}
+}
+
+func TestRegisterMetaTools_ToolDiscoveryFlag(t *testing.T) {
+	t.Parallel()
+
+	run := func(t *testing.T, discovery bool) ([]string, *mcpclient.Client, context.Context) {
+		t.Helper()
+		cfg := config.DefaultConfig()
+		cfg.Server.ToolDiscovery = discovery
+		reg := registry.New()
+		store, err := auth.NewFileStore(filepath.Join(t.TempDir(), "auth.json"))
+		if err != nil {
+			t.Fatalf("NewFileStore failed: %v", err)
+		}
+		h := meta.NewHandler(reg, store, nil)
+		upstream := transport.NewUpstreamServer(reg)
+		upstream.SetToolDiscovery(cfg.Server.ToolDiscovery)
+		registerMetaTools(upstream, h, cfg, filepath.Join(t.TempDir(), "config.yaml"))
+
+		httpSrv := httptest.NewServer(upstream.Handler())
+		t.Cleanup(httpSrv.Close)
+		cli, err := mcpclient.NewSSEMCPClient(httpSrv.URL + "/sse")
+		if err != nil {
+			t.Fatalf("NewSSEMCPClient failed: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(cancel)
+		if err := cli.Start(ctx); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		t.Cleanup(func() { _ = cli.Close() })
+		if _, err := cli.Initialize(ctx, mcp.InitializeRequest{
+			Params: mcp.InitializeParams{ClientInfo: mcp.Implementation{Name: "meta-tools-test", Version: "1.0"}},
+		}); err != nil {
+			t.Fatalf("Initialize failed: %v", err)
+		}
+		res, err := cli.ListTools(ctx, mcp.ListToolsRequest{})
+		if err != nil {
+			t.Fatalf("ListTools failed: %v", err)
+		}
+		names := make([]string, 0, len(res.Tools))
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
+		}
+		return names, cli, ctx
+	}
+
+	names, cli, ctx := run(t, true)
+	foundSearch, foundCall := false, false
+	for _, name := range names {
+		if name == "veronica_search_tools" {
+			foundSearch = true
+		}
+		if name == "veronica_call_tool" {
+			foundCall = true
+		}
+	}
+	if !foundSearch || !foundCall {
+		t.Fatalf("expected discovery meta-tools listed, got %v", names)
+	}
+
+	searchRes, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "veronica_search_tools", Arguments: map[string]any{"query": "anything"}},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("veronica_search_tools call failed: err=%v res=%+v", err, searchRes)
+	}
+
+	callRes, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "veronica_call_tool", Arguments: map[string]any{"name": "missing_tool"}},
+	})
+	if err != nil {
+		t.Fatalf("veronica_call_tool call errored at transport level: %v", err)
+	}
+	if !callRes.IsError {
+		t.Fatalf("expected IsError for unknown tool, got %+v", callRes)
+	}
+
+	names, _, _ = run(t, false)
+	for _, name := range names {
+		if name == "veronica_search_tools" || name == "veronica_call_tool" {
+			t.Fatalf("expected discovery meta-tools absent when disabled, got %v", names)
+		}
 	}
 }
