@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux || darwin
 
 package transport
 
@@ -19,7 +19,7 @@ func ListenReusePort(addr string) (net.Listener, error) {
 					sockErr = err
 					return
 				}
-				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEPORT, 1)
+				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 1)
 			}); err != nil {
 				return err
 			}
