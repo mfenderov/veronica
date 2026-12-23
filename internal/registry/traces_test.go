@@ -59,29 +59,25 @@ func TestRingBufferTraceRecorder_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 
 	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < 50; j++ {
 				recorder.Record(domain.ToolTrace{
-					ID:         fmt.Sprintf("trace-%d-%d", id, j),
+					ID:         fmt.Sprintf("trace-%d-%d", i, j),
 					Timestamp:  time.Now(),
 					ModuleName: "mod",
 					ToolName:   "tool",
 					Duration:   time.Millisecond,
 				})
 			}
-		}(i)
+		})
 	}
 
 	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < 50; j++ {
 				_ = recorder.Recent(10)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -142,9 +138,7 @@ func TestGenerateTraceIDUniqueAcrossGoroutines(t *testing.T) {
 	results := make(chan string, workers*perWorker)
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < perWorker; j++ {
 				id := generateTraceID()
 				if id == "" {
@@ -153,7 +147,7 @@ func TestGenerateTraceIDUniqueAcrossGoroutines(t *testing.T) {
 				}
 				results <- id
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(results)

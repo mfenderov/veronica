@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 )
 
 type nonHTTPTransport struct{}
@@ -46,5 +47,17 @@ func TestNewDownstreamTransportFromFallback(t *testing.T) {
 	}
 	if !transport.ForceAttemptHTTP2 {
 		t.Fatal("expected ForceAttemptHTTP2 in fallback transport")
+	}
+	if transport.DialContext == nil {
+		t.Fatal("expected fallback transport to configure DialContext")
+	}
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 90s", transport.IdleConnTimeout)
+	}
+	if transport.TLSHandshakeTimeout != 10*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want 10s", transport.TLSHandshakeTimeout)
+	}
+	if transport.ExpectContinueTimeout != 1*time.Second {
+		t.Fatalf("ExpectContinueTimeout = %v, want 1s", transport.ExpectContinueTimeout)
 	}
 }

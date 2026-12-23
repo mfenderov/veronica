@@ -273,7 +273,7 @@ func mountAllModules(ctx context.Context, cfg *config.Config, factory meta.Clien
 			continue
 		}
 		if !quiet {
-			logMountedModule(os.Stdout, name, results[i].toolCount)
+			logMountedModule(os.Stdout, cfg.Modules[name].Name, results[i].toolCount)
 		}
 	}
 }

@@ -12,8 +12,8 @@ func BenchmarkContentConversion(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		converted := toToolContent(content)
-		if converted.Text == "" {
-			b.Fatal("conversion dropped text")
+		if len(converted.Text) != len(content.Text) {
+			b.Fatalf("conversion changed text length: got %d want %d", len(converted.Text), len(content.Text))
 		}
 		back := toMCPContent(converted)
 		if _, ok := back.(mcp.TextContent); !ok {

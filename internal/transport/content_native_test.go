@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -59,8 +58,8 @@ func TestToMCPContentFallsBackWhenNativeWrongType(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected mcp.TextContent, got %T", back)
 	}
-	if !strings.Contains(text.Text, "raw text") {
-		t.Fatalf("expected Raw fallback to win, got %q", text.Text)
+	if text.Text != "raw text" {
+		t.Fatalf("expected exact Raw fallback, got %q", text.Text)
 	}
 }
 

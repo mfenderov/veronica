@@ -4,6 +4,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -147,8 +148,8 @@ const (
 )
 
 // sharedDownstreamTransport pools idle HTTP connections across all downstream
-// modules and calls. http.DefaultTransport caps idle connections per host at 2,
-// which throttles concurrent calls to the same remote MCP server.
+// modules and calls. http.DefaultTransport caps idle connections per host at 2;
+// raising the cap reduces connection churn for bursts to the same host.
 var sharedDownstreamTransport = newDownstreamTransportFrom(http.DefaultTransport)
 
 func newDownstreamTransportFrom(base http.RoundTripper) *http.Transport {
@@ -159,10 +160,17 @@ func newDownstreamTransportFrom(base http.RoundTripper) *http.Transport {
 		return clone
 	}
 	return &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        downstreamMaxIdleConns,
-		MaxIdleConnsPerHost: downstreamMaxIdleConnsPerHost,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          downstreamMaxIdleConns,
+		MaxIdleConnsPerHost:   downstreamMaxIdleConnsPerHost,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
 
