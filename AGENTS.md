@@ -18,6 +18,7 @@ make test-e2e      # go test -v -race -shuffle=on ./e2e/...
 make test-coverage # coverprofile + HTML
 make crap          # go test -coverprofile + `go tool gocrap -exclude '*_test.go' -max 10 ./...`
 make lint          # go tool golangci-lint run  (NOT bare `golangci-lint`)
+make bench         # Run gateway performance benchmarks with allocs (no unit tests)
 make fmt           # go fmt ./...
 make fix           # go fix ./...
 make tidy          # go mod tidy && go mod tidy --diff  (CI fails if not tidy)
@@ -83,8 +84,10 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
 ## Code organization
 
 - `cmd/veronica/main.go`: Cobra root (`serve/list/version/tui/doctor/install-service`),
-  `setupApp`, `mountAllModules/mountSingleModule`, `registerMetaTools`,
-  `populateDefaultModules`, gateway-auth wrapping (`buildGatewayHandler`).
+  `setupApp`, `mountAllModules/mountSingleModule` (`mountAllModules` mounts enabled
+  modules concurrently via `sync.WaitGroup.Go` and logs sorted module outcomes),
+  `registerMetaTools`, `populateDefaultModules`, gateway-auth wrapping
+  (`buildGatewayHandler`).
 - `cmd/veronica/service.go`: `install-service` rendering (`renderSystemdUnit`,
   `renderLaunchAgent`), `quotePath`, `serviceFilePath` (linux
   `~/.config/systemd/user/veronica.service`, darwin
@@ -181,7 +184,7 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
   `NewStdioWithOptions(command, env, args)` + `WithLegacyProtocolOnly()` (required
   for Python FastMCP servers that reject `server/discover`; keep the existing
   `//nolint:staticcheck` on that call).
-- HTTP: `http.Client{Transport: RetryRoundTripper(Default), Timeout: 30s}`.
+- HTTP: `http.Client{Transport: RetryRoundTripper(sharedDownstreamTransport), Timeout: 30s}`.
   `DefaultRetryConfig`: MaxRetries 2, 100ms initial, 1s max, factor 2.0 + jitter.
   Retries only transient network errors (not `Canceled`/`DeadlineExceeded`) and
   statuses 429/502/503/504; request body buffered/rewound via `GetBody`.
@@ -293,5 +296,10 @@ test-only helper (`Check`, `Layer(...).MayOnlyImport/MustNotImport`), not runtim
 - CI release quirk: `cog bump --auto` on main falls back to `--patch` when no
   feat/fix is detected, then pushes main + tag and dispatches `release.yml`, which
   requires HEAD to be exactly the tag.
+- `ToolContent.Native` (`json:"-"`) is an opaque transport fast-path field set by
+  `toToolContent` and consumed by `toMCPContent`; Raw/flattened fallback remains
+  authoritative when Native is absent or not an `mcp.Content`. Trace IDs are atomic
+  in-process sequences (not crypto-random). Downstream HTTP uses
+  `sharedDownstreamTransport` (cloned DefaultTransport, 200 idle / 64 per host).
 - No `fmt.Print*` in tests, no `time.Sleep` in tests, no `context.Background()` in
   tests — all are lint errors, not suggestions.
