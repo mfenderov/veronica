@@ -480,3 +480,267 @@ func TestAuthenticatedSharedGateway(t *testing.T) {
 		t.Fatalf("expected one active module, got %d", status.ActiveModules)
 	}
 }
+
+func registerGatewayDiscoveryTools(u *transport.UpstreamServer, h *meta.Handler) {
+	u.RegisterCustomTool(
+		domain.Tool{Name: "veronica_search_tools", Description: "Search the tool catalog"},
+		func(ctx context.Context, args any) (domain.ToolResult, error) {
+			var p struct {
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			b, _ := json.Marshal(args)
+			_ = json.Unmarshal(b, &p)
+			res, err := h.SearchTools(ctx, p.Query, p.Limit)
+			if err != nil {
+				return transport.ResultError(err), nil
+			}
+			return transport.ResultJSON(res), nil
+		},
+	)
+	u.RegisterCustomTool(
+		domain.Tool{Name: "veronica_call_tool", Description: "Call a tool found by search"},
+		func(ctx context.Context, args any) (domain.ToolResult, error) {
+			var p struct {
+				Name      string `json:"name"`
+				Arguments any    `json:"arguments"`
+			}
+			b, _ := json.Marshal(args)
+			_ = json.Unmarshal(b, &p)
+			res, err := h.InvokeTool(ctx, p.Name, p.Arguments)
+			if err != nil {
+				return transport.ResultError(err), nil
+			}
+			return res, nil
+		},
+	)
+}
+
+func e2eResultText(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) == 0 {
+		t.Fatal("expected non-empty tool result content")
+	}
+	text, ok := res.Content[0].(mcp.TextContent)
+	if !ok {
+		t.Fatalf("result content[0] = %T, want mcp.TextContent", res.Content[0])
+	}
+	return text.Text
+}
+
+func e2eToolNames(t *testing.T, cli *mcpclient.Client, ctx context.Context) []string {
+	t.Helper()
+	res, err := cli.ListTools(ctx, mcp.ListToolsRequest{})
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	names := make([]string, 0, len(res.Tools))
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+	}
+	return names
+}
+
+func e2eHasToolName(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestToolDiscoveryE2E(t *testing.T) {
+	stdioBin := buildMockStdioBinary(t)
+
+	reg := registry.New()
+	store, err := auth.NewFileStore(filepath.Join(t.TempDir(), "auth.json"))
+	if err != nil {
+		t.Fatalf("failed to init auth store: %v", err)
+	}
+	factory := &testClientFactory{}
+	metaHandler := meta.NewHandler(reg, store, factory)
+
+	moduleCfg := domain.ModuleConfig{
+		Name:      "stdio-mod",
+		Transport: domain.TransportStdio,
+		Command:   stdioBin,
+	}
+	stdioClient, err := factory.CreateClient(t.Context(), moduleCfg)
+	if err != nil {
+		t.Fatalf("failed to create stdio module client: %v", err)
+	}
+	if err := stdioClient.Start(t.Context()); err != nil {
+		t.Fatalf("failed to start stdio module: %v", err)
+	}
+	t.Cleanup(func() { _ = stdioClient.Stop(t.Context()) })
+	if err := reg.Register(domain.NewModule(moduleCfg), stdioClient); err != nil {
+		t.Fatalf("failed to register stdio module: %v", err)
+	}
+
+	upstream := transport.NewUpstreamServer(reg)
+	upstream.SetToolDiscovery(true)
+	registerGatewayMetaTools(upstream, metaHandler)
+	registerGatewayDiscoveryTools(upstream, metaHandler)
+
+	gatewaySrv := httptest.NewServer(upstream.Handler())
+	t.Cleanup(gatewaySrv.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	cli, err := mcpclient.NewStreamableHttpClient(gatewaySrv.URL + "/mcp")
+	if err != nil {
+		t.Fatalf("NewStreamableHttpClient failed: %v", err)
+	}
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("client.Start failed: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	if _, err := cli.Initialize(ctx, mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ClientInfo: mcp.Implementation{Name: "discovery-e2e", Version: "1.0.0"},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	names := e2eToolNames(t, cli, ctx)
+	for _, want := range []string{"veronica_search_tools", "veronica_call_tool", "veronica_status"} {
+		if !e2eHasToolName(names, want) {
+			t.Fatalf("expected %s in tools/list, got %v", want, names)
+		}
+	}
+	if e2eHasToolName(names, "stdio-mod_echo") {
+		t.Fatalf("expected downstream tool hidden in discovery mode, got %v", names)
+	}
+
+	searchRes, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "veronica_search_tools",
+			Arguments: map[string]any{"query": "echo"},
+		},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("veronica_search_tools failed: err=%v res=%+v", err, searchRes)
+	}
+	var searchPayload meta.ToolSearchResult
+	if err := json.Unmarshal([]byte(e2eResultText(t, searchRes)), &searchPayload); err != nil {
+		t.Fatalf("failed to decode search payload: %v", err)
+	}
+	foundEcho := false
+	for _, tool := range searchPayload.Tools {
+		if tool.Name == "stdio-mod_echo" {
+			foundEcho = true
+			if tool.InputSchema == nil {
+				t.Fatal("expected inputSchema in search result")
+			}
+		}
+	}
+	if !foundEcho {
+		t.Fatalf("expected stdio-mod_echo in search results, got %+v", searchPayload.Tools)
+	}
+
+	callRes, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "veronica_call_tool",
+			Arguments: map[string]any{
+				"name":      "stdio-mod_echo",
+				"arguments": map[string]any{"msg": "discovery-e2e"},
+			},
+		},
+	})
+	if err != nil || callRes.IsError {
+		t.Fatalf("veronica_call_tool failed: err=%v res=%+v", err, callRes)
+	}
+	if got := e2eResultText(t, callRes); got != "echo: discovery-e2e" {
+		t.Fatalf("unexpected proxied result %q", got)
+	}
+
+	if _, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "stdio-mod_echo"},
+	}); err == nil {
+		t.Fatal("expected direct call to hidden tool to fail")
+	}
+
+	deployRes, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "veronica_deploy_module",
+			Arguments: map[string]any{
+				"name":      "dynamic-stdio",
+				"transport": "stdio",
+				"command":   stdioBin,
+			},
+		},
+	})
+	if err != nil || deployRes.IsError {
+		t.Fatalf("deploy dynamic-stdio failed: err=%v res=%+v", err, deployRes)
+	}
+
+	names = e2eToolNames(t, cli, ctx)
+	if e2eHasToolName(names, "dynamic-stdio_echo") {
+		t.Fatalf("expected deployed downstream tool hidden, got %v", names)
+	}
+
+	searchRes, err = cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "veronica_search_tools",
+			Arguments: map[string]any{"query": "dynamic-stdio_echo"},
+		},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("veronica_search_tools after deploy failed: err=%v res=%+v", err, searchRes)
+	}
+	var dynamicPayload meta.ToolSearchResult
+	if err := json.Unmarshal([]byte(e2eResultText(t, searchRes)), &dynamicPayload); err != nil {
+		t.Fatalf("failed to decode search payload: %v", err)
+	}
+	if len(dynamicPayload.Tools) == 0 || dynamicPayload.Tools[0].Name != "dynamic-stdio_echo" {
+		t.Fatalf("expected dynamic-stdio_echo first after deploy, got %+v", dynamicPayload.Tools)
+	}
+
+	dynamicCall, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "veronica_call_tool",
+			Arguments: map[string]any{
+				"name":      "dynamic-stdio_echo",
+				"arguments": map[string]any{"msg": "dynamic"},
+			},
+		},
+	})
+	if err != nil || dynamicCall.IsError {
+		t.Fatalf("veronica_call_tool dynamic failed: err=%v res=%+v", err, dynamicCall)
+	}
+	if got := e2eResultText(t, dynamicCall); got != "echo: dynamic" {
+		t.Fatalf("unexpected dynamic proxied result %q", got)
+	}
+
+	recallRes, err := cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "veronica_recall_module",
+			Arguments: map[string]any{"name": "dynamic-stdio"},
+		},
+	})
+	if err != nil || recallRes.IsError {
+		t.Fatalf("recall dynamic-stdio failed: err=%v res=%+v", err, recallRes)
+	}
+
+	searchRes, err = cli.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "veronica_search_tools",
+			Arguments: map[string]any{"query": "dynamic-stdio_echo"},
+		},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("veronica_search_tools after recall failed: err=%v res=%+v", err, searchRes)
+	}
+	var afterRecall meta.ToolSearchResult
+	if err := json.Unmarshal([]byte(e2eResultText(t, searchRes)), &afterRecall); err != nil {
+		t.Fatalf("failed to decode search payload: %v", err)
+	}
+	for _, tool := range afterRecall.Tools {
+		if tool.Name == "dynamic-stdio_echo" {
+			t.Fatalf("expected recalled tool gone from search, got %+v", afterRecall.Tools)
+		}
+	}
+}
