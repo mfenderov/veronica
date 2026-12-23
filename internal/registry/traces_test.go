@@ -133,3 +133,39 @@ func TestRegistry_CallTool_RecordsTrace(t *testing.T) {
 	assert.False(t, traces[0].IsError)
 	assert.NotEmpty(t, traces[0].ID)
 }
+
+func TestGenerateTraceIDUniqueAcrossGoroutines(t *testing.T) {
+	t.Parallel()
+
+	const workers = 8
+	const perWorker = 500
+	results := make(chan string, workers*perWorker)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				id := generateTraceID()
+				if id == "" {
+					t.Error("empty trace ID")
+					return
+				}
+				results <- id
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[string]struct{}, workers*perWorker)
+	for id := range results {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate trace ID %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != workers*perWorker {
+		t.Fatalf("expected %d unique IDs, got %d", workers*perWorker, len(seen))
+	}
+}
