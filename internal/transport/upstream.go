@@ -219,6 +219,9 @@ func toMCPResult(res domain.ToolResult) *mcp.CallToolResult {
 // carry their verbatim wire form are restored losslessly; the rest are rebuilt
 // from the flattened view so text-only producers keep working.
 func toMCPContent(c domain.ToolContent) mcp.Content {
+	if native, ok := c.Native.(mcp.Content); ok {
+		return native
+	}
 	if len(c.Raw) > 0 {
 		if content, err := mcp.UnmarshalContent(c.Raw); err == nil {
 			return content

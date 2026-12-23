@@ -257,6 +257,7 @@ func toToolContent(c mcp.Content) domain.ToolContent {
 		content.Raw = raw
 	}
 
+	content.Native = c
 	return content
 }
 
