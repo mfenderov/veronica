@@ -3,7 +3,9 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -258,6 +260,35 @@ func (u *UpstreamServer) StartWithHandler(addr string, handler http.Handler) err
 	u.mu.Unlock()
 
 	return srv.ListenAndServe()
+}
+
+// ServeListener serves the gateway handler on the supplied listener and stores
+// the server so Shutdown/Close can stop it. A server closed via Shutdown or
+// Close returns nil.
+func (u *UpstreamServer) ServeListener(ln net.Listener, handler http.Handler) error {
+	u.mu.Lock()
+	u.httpServer = &http.Server{Handler: handler}
+	srv := u.httpServer
+	u.mu.Unlock()
+
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// Close force-closes the HTTP server and active SSE sessions.
+func (u *UpstreamServer) Close() error {
+	u.mu.RLock()
+	srv := u.httpServer
+	u.mu.RUnlock()
+
+	u.sseServer.CloseSessions()
+	if srv != nil {
+		return srv.Close()
+	}
+	return nil
 }
 
 // ServeStdio starts the MCP gateway over standard input and output.
