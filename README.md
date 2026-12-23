@@ -588,6 +588,9 @@ make crap
 # Run golangci-lint
 make lint
 
+# Run gateway performance benchmarks
+make bench
+
 # Run code formatters and modern Go fixers
 make fmt
 make fix

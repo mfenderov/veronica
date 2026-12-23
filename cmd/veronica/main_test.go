@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -955,6 +956,78 @@ func TestHandleCallTool(t *testing.T) {
 	}
 }
 
+func TestParseSearchToolsArgs(t *testing.T) {
+	t.Parallel()
+
+	type fallback struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+
+	cases := []struct {
+		name      string
+		args      any
+		wantQuery string
+		wantLimit int
+	}{
+		{name: "nil", args: nil},
+		{name: "map string and float limit", args: map[string]any{"query": "echo", "limit": float64(7)}, wantQuery: "echo", wantLimit: 7},
+		{name: "map string and int limit", args: map[string]any{"query": "echo", "limit": 3}, wantQuery: "echo", wantLimit: 3},
+		{name: "wrong types", args: map[string]any{"query": 42, "limit": "x"}},
+		{name: "missing limit", args: map[string]any{"query": "echo"}, wantQuery: "echo"},
+		{name: "fallback struct", args: fallback{Query: "echo", Limit: 4}, wantQuery: "echo", wantLimit: 4},
+	}
+	for _, tc := range cases {
+		query, limit := parseSearchToolsArgs(tc.args)
+		if query != tc.wantQuery || limit != tc.wantLimit {
+			t.Errorf("%s: got (%q, %d), want (%q, %d)", tc.name, query, limit, tc.wantQuery, tc.wantLimit)
+		}
+	}
+}
+
+func TestParseCallToolArgs(t *testing.T) {
+	t.Parallel()
+
+	type fallback struct {
+		Name      string `json:"name"`
+		Arguments any    `json:"arguments"`
+	}
+
+	inner := map[string]any{"query": "x"}
+	if name, args := parseCallToolArgs(map[string]any{"name": "slack_search_public", "arguments": inner}); name != "slack_search_public" || !reflect.DeepEqual(args, inner) {
+		t.Fatalf("map args parsed as (%q, %v)", name, args)
+	}
+	if name, args := parseCallToolArgs(fallback{Name: "echo", Arguments: inner}); name != "echo" || !reflect.DeepEqual(args, any(inner)) {
+		t.Fatalf("fallback args parsed as (%q, %v)", name, args)
+	}
+	if name, args := parseCallToolArgs(nil); name != "" || args != nil {
+		t.Fatalf("nil args parsed as (%q, %v)", name, args)
+	}
+	if name, _ := parseCallToolArgs(map[string]any{"name": 123}); name != "" {
+		t.Fatalf("wrong-typed name parsed as %q", name)
+	}
+}
+
+func TestIntArg(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   any
+		want int
+	}{
+		{float64(5), 5},
+		{int(6), 6},
+		{int64(7), 7},
+		{json.Number("8"), 8},
+		{"bad", 0},
+		{nil, 0},
+	}
+	for _, tc := range cases {
+		if got := intArg(tc.in); got != tc.want {
+			t.Errorf("intArg(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestRegisterMetaTools_ToolDiscoveryFlag(t *testing.T) {
 	t.Parallel()
 
@@ -1036,5 +1109,155 @@ func TestRegisterMetaTools_ToolDiscoveryFlag(t *testing.T) {
 		if name == "veronica_search_tools" || name == "veronica_call_tool" {
 			t.Fatalf("expected discovery meta-tools absent when disabled, got %v", names)
 		}
+	}
+}
+
+type gatedMountClient struct {
+	name    string
+	started chan<- string
+	release <-chan struct{}
+}
+
+func (c *gatedMountClient) Start(ctx context.Context) error {
+	c.started <- c.name
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (c *gatedMountClient) Stop(context.Context) error { return nil }
+func (c *gatedMountClient) ListTools(context.Context) ([]domain.Tool, error) {
+	return []domain.Tool{{Name: "echo"}}, nil
+}
+func (c *gatedMountClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return transport.ResultText("ok"), nil
+}
+func (c *gatedMountClient) Status() domain.ModuleStatus { return domain.StatusActive }
+
+type failingMountClient struct{ err error }
+
+func (c *failingMountClient) Start(context.Context) error { return c.err }
+func (c *failingMountClient) Stop(context.Context) error  { return nil }
+func (c *failingMountClient) ListTools(context.Context) ([]domain.Tool, error) {
+	return nil, c.err
+}
+func (c *failingMountClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return domain.ToolResult{}, c.err
+}
+func (c *failingMountClient) Status() domain.ModuleStatus { return domain.StatusError }
+
+type mountTestFactory struct {
+	started chan<- string
+	release <-chan struct{}
+	fail    map[string]error
+}
+
+func (f *mountTestFactory) CreateClient(_ context.Context, cfg domain.ModuleConfig) (domain.DownstreamClient, error) {
+	if err := f.fail[cfg.Name]; err != nil {
+		return &failingMountClient{err: err}, nil
+	}
+	return &gatedMountClient{name: cfg.Name, started: f.started, release: f.release}, nil
+}
+
+func TestMountAllModulesConcurrent(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	cfg := config.DefaultConfig()
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		cfg.AddModule(domain.ModuleConfig{Name: name, Transport: domain.TransportStdio, Command: "/bin/" + name})
+	}
+	cfg.AddModule(domain.ModuleConfig{Name: "off", Transport: domain.TransportStdio, Command: "/bin/off", Disabled: true})
+
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	factory := &mountTestFactory{started: started, release: release}
+	reg := registry.New()
+
+	done := make(chan struct{})
+	go func() {
+		mountAllModules(ctx, cfg, factory, reg, true)
+		close(done)
+	}()
+
+	seen := make(map[string]bool)
+	for len(seen) < 3 {
+		select {
+		case name := <-started:
+			seen[name] = true
+		case <-ctx.Done():
+			close(release)
+			t.Fatalf("expected 3 modules to start concurrently, saw %v", seen)
+		}
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("mountAllModules did not finish after release")
+	}
+
+	if len(reg.ListModules()) != 3 {
+		t.Fatalf("expected 3 registered modules, got %d", len(reg.ListModules()))
+	}
+	for _, mod := range reg.ListModules() {
+		if mod.Status != domain.StatusActive {
+			t.Fatalf("expected %s active, got %s", mod.Name, mod.Status)
+		}
+	}
+}
+
+func TestMountAllModulesPartialFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	cfg := config.DefaultConfig()
+	cfg.AddModule(domain.ModuleConfig{Name: "good", Transport: domain.TransportStdio, Command: "/bin/good"})
+	cfg.AddModule(domain.ModuleConfig{Name: "bad", Transport: domain.TransportStdio, Command: "/bin/bad"})
+
+	started := make(chan string, 1)
+	release := make(chan struct{})
+	factory := &mountTestFactory{
+		started: started,
+		release: release,
+		fail:    map[string]error{"bad": errors.New("boom")},
+	}
+	reg := registry.New()
+
+	done := make(chan struct{})
+	go func() {
+		mountAllModules(ctx, cfg, factory, reg, true)
+		close(done)
+	}()
+
+	select {
+	case name := <-started:
+		if name != "good" {
+			t.Fatalf("unexpected started module %q", name)
+		}
+	case <-ctx.Done():
+		t.Fatal("good module did not start")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("mountAllModules did not finish after release")
+	}
+
+	modules := reg.ListModules()
+	if len(modules) != 2 {
+		t.Fatalf("expected 2 registered modules, got %d", len(modules))
+	}
+	byName := map[string]domain.ModuleStatus{}
+	for _, mod := range modules {
+		byName[mod.Name] = mod.Status
+	}
+	if byName["good"] != domain.StatusActive || byName["bad"] != domain.StatusError {
+		t.Fatalf("expected good active and bad error, got %v", byName)
 	}
 }

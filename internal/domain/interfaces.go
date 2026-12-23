@@ -33,6 +33,9 @@ type ToolContent struct {
 	Data     string          `json:"data,omitempty"`
 	MIMEType string          `json:"mimeType,omitempty"`
 	Raw      json.RawMessage `json:"raw,omitempty"`
+	// Native holds a transport-specific representation for in-process fast paths.
+	// It is opaque to the domain and ignored by JSON serialization.
+	Native any `json:"-"`
 }
 
 // ToolResult encapsulates the outcome of executing an MCP tool.

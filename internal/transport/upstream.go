@@ -215,10 +215,15 @@ func toMCPResult(res domain.ToolResult) *mcp.CallToolResult {
 	}
 }
 
-// toMCPContent renders a domain content item back into an MCP block. Items that
-// carry their verbatim wire form are restored losslessly; the rest are rebuilt
-// from the flattened view so text-only producers keep working.
+// toMCPContent renders a domain content item back into an MCP block. When Native
+// implements mcp.Content it is returned directly, taking precedence over the Raw
+// verbatim wire form and the flattened-view fallback; items with Raw are restored
+// losslessly, and the rest are rebuilt from the flattened view so text-only
+// producers keep working.
 func toMCPContent(c domain.ToolContent) mcp.Content {
+	if native, ok := c.Native.(mcp.Content); ok {
+		return native
+	}
 	if len(c.Raw) > 0 {
 		if content, err := mcp.UnmarshalContent(c.Raw); err == nil {
 			return content

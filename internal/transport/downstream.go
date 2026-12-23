@@ -4,6 +4,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -141,9 +142,41 @@ func (a *DownstreamAdapter) resolveToken(ctx context.Context) *domain.AuthToken 
 	return nil
 }
 
+const (
+	downstreamMaxIdleConns        = 200
+	downstreamMaxIdleConnsPerHost = 64
+)
+
+// sharedDownstreamTransport pools idle HTTP connections across all downstream
+// modules and calls. http.DefaultTransport caps idle connections per host at 2;
+// raising the cap reduces connection churn for bursts to the same host.
+var sharedDownstreamTransport = newDownstreamTransportFrom(http.DefaultTransport)
+
+func newDownstreamTransportFrom(base http.RoundTripper) *http.Transport {
+	if baseTransport, ok := base.(*http.Transport); ok {
+		clone := baseTransport.Clone()
+		clone.MaxIdleConns = downstreamMaxIdleConns
+		clone.MaxIdleConnsPerHost = downstreamMaxIdleConnsPerHost
+		return clone
+	}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          downstreamMaxIdleConns,
+		MaxIdleConnsPerHost:   downstreamMaxIdleConnsPerHost,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
 func (a *DownstreamAdapter) createHTTPClient() (*client.Client, error) {
 	httpClient := &http.Client{
-		Transport: NewRetryRoundTripper(http.DefaultTransport, DefaultRetryConfig()),
+		Transport: NewRetryRoundTripper(sharedDownstreamTransport, DefaultRetryConfig()),
 		Timeout:   30 * time.Second,
 	}
 
@@ -257,6 +290,7 @@ func toToolContent(c mcp.Content) domain.ToolContent {
 		content.Raw = raw
 	}
 
+	content.Native = c
 	return content
 }
 

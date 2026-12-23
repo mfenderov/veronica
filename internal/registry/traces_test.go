@@ -59,29 +59,25 @@ func TestRingBufferTraceRecorder_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 
 	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < 50; j++ {
 				recorder.Record(domain.ToolTrace{
-					ID:         fmt.Sprintf("trace-%d-%d", id, j),
+					ID:         fmt.Sprintf("trace-%d-%d", i, j),
 					Timestamp:  time.Now(),
 					ModuleName: "mod",
 					ToolName:   "tool",
 					Duration:   time.Millisecond,
 				})
 			}
-		}(i)
+		})
 	}
 
 	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := 0; j < 50; j++ {
 				_ = recorder.Recent(10)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -132,4 +128,38 @@ func TestRegistry_CallTool_RecordsTrace(t *testing.T) {
 	assert.Equal(t, "echo", traces[0].ToolName)
 	assert.False(t, traces[0].IsError)
 	assert.NotEmpty(t, traces[0].ID)
+}
+
+func TestGenerateTraceIDUniqueAcrossGoroutines(t *testing.T) {
+	t.Parallel()
+
+	const workers = 8
+	const perWorker = 500
+	results := make(chan string, workers*perWorker)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Go(func() {
+			for j := 0; j < perWorker; j++ {
+				id := generateTraceID()
+				if id == "" {
+					t.Error("empty trace ID")
+					return
+				}
+				results <- id
+			}
+		})
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[string]struct{}, workers*perWorker)
+	for id := range results {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate trace ID %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != workers*perWorker {
+		t.Fatalf("expected %d unique IDs, got %d", workers*perWorker, len(seen))
+	}
 }

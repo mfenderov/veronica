@@ -1,9 +1,9 @@
 package registry
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mfenderov/veronica/internal/domain"
@@ -80,8 +80,8 @@ func (r *RingBufferTraceRecorder) itemIndex(count, offset int) int {
 	return (r.start - 1 - offset + r.capacity) % r.capacity
 }
 
+var traceSequence atomic.Uint64
+
 func generateTraceID() string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	return strconv.FormatUint(traceSequence.Add(1), 16)
 }
