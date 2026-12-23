@@ -2,7 +2,9 @@ package meta_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -33,7 +35,6 @@ func (c *discoveryClient) CallTool(_ context.Context, call domain.ToolCall) (dom
 }
 func (c *discoveryClient) Status() domain.ModuleStatus { return domain.StatusActive }
 
-//nolint:unparam // callers capture the client to assert forwarded calls.
 func registerModule(t *testing.T, reg *registry.Registry, name string, tools ...domain.Tool) *discoveryClient {
 	t.Helper()
 	client := &discoveryClient{tools: tools}
@@ -272,4 +273,47 @@ func TestSearchTools_ConcurrentWithCatalogChanges(t *testing.T) {
 		registerModule(t, reg, fmt.Sprintf("mod%d", i), domain.Tool{Name: "widget", Description: "widget tool"})
 	}
 	wg.Wait()
+}
+
+func TestInvokeTool_ForwardsAndReturnsResult(t *testing.T) {
+	t.Parallel()
+	reg := registry.New()
+	client := registerModule(t, reg, "slack",
+		domain.Tool{Name: "search_public", Description: "search"},
+	)
+	h := meta.NewHandler(reg, nil, nil)
+	args := map[string]any{"query": "deploy"}
+
+	res, err := h.InvokeTool(t.Context(), "slack_search_public", args)
+	if err != nil {
+		t.Fatalf("InvokeTool failed: %v", err)
+	}
+	if len(res.Content) != 1 || res.Content[0].Text != "called search_public" {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	if len(client.called) != 1 {
+		t.Fatalf("expected 1 downstream call, got %d", len(client.called))
+	}
+	if client.called[0].ToolName != "search_public" {
+		t.Fatalf("expected downstream name search_public, got %q", client.called[0].ToolName)
+	}
+	if !reflect.DeepEqual(client.called[0].Arguments, args) {
+		t.Fatalf("arguments not forwarded unchanged: got %+v want %+v", client.called[0].Arguments, args)
+	}
+}
+
+func TestInvokeTool_Errors(t *testing.T) {
+	t.Parallel()
+	reg := registry.New()
+	registerModule(t, reg, "broken", domain.Tool{Name: "run", Description: "run"})
+	h := meta.NewHandler(reg, nil, nil)
+
+	if _, err := h.InvokeTool(t.Context(), "  ", nil); err == nil {
+		t.Fatal("expected error for empty tool name")
+	}
+
+	_, err := h.InvokeTool(t.Context(), "missing_tool", nil)
+	if !errors.Is(err, domain.ErrToolNotFound) {
+		t.Fatalf("expected ErrToolNotFound, got %v", err)
+	}
 }

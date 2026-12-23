@@ -46,6 +46,14 @@ func (h *Handler) SearchTools(_ context.Context, query string, limit int) (ToolS
 	return ToolSearchResult{Query: trimmed, Total: len(ranked), Tools: tools}, nil
 }
 
+// InvokeTool forwards a call to a catalog tool and returns its result unchanged.
+func (h *Handler) InvokeTool(ctx context.Context, name string, arguments any) (domain.ToolResult, error) {
+	if strings.TrimSpace(name) == "" {
+		return domain.ToolResult{}, errors.New("tool name is required")
+	}
+	return h.registry.CallTool(ctx, domain.ToolCall{ToolName: name, Arguments: arguments})
+}
+
 // normalizeSearchLimit applies the default and maximum search result limits.
 func normalizeSearchLimit(limit int) int {
 	if limit <= 0 {
