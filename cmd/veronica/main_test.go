@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -952,6 +953,78 @@ func TestHandleCallTool(t *testing.T) {
 	}
 	if !empty.IsError {
 		t.Fatalf("expected error result for empty name, got %+v", empty)
+	}
+}
+
+func TestParseSearchToolsArgs(t *testing.T) {
+	t.Parallel()
+
+	type fallback struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+
+	cases := []struct {
+		name      string
+		args      any
+		wantQuery string
+		wantLimit int
+	}{
+		{name: "nil", args: nil},
+		{name: "map string and float limit", args: map[string]any{"query": "echo", "limit": float64(7)}, wantQuery: "echo", wantLimit: 7},
+		{name: "map string and int limit", args: map[string]any{"query": "echo", "limit": 3}, wantQuery: "echo", wantLimit: 3},
+		{name: "wrong types", args: map[string]any{"query": 42, "limit": "x"}},
+		{name: "missing limit", args: map[string]any{"query": "echo"}, wantQuery: "echo"},
+		{name: "fallback struct", args: fallback{Query: "echo", Limit: 4}, wantQuery: "echo", wantLimit: 4},
+	}
+	for _, tc := range cases {
+		query, limit := parseSearchToolsArgs(tc.args)
+		if query != tc.wantQuery || limit != tc.wantLimit {
+			t.Errorf("%s: got (%q, %d), want (%q, %d)", tc.name, query, limit, tc.wantQuery, tc.wantLimit)
+		}
+	}
+}
+
+func TestParseCallToolArgs(t *testing.T) {
+	t.Parallel()
+
+	type fallback struct {
+		Name      string `json:"name"`
+		Arguments any    `json:"arguments"`
+	}
+
+	inner := map[string]any{"query": "x"}
+	if name, args := parseCallToolArgs(map[string]any{"name": "slack_search_public", "arguments": inner}); name != "slack_search_public" || !reflect.DeepEqual(args, inner) {
+		t.Fatalf("map args parsed as (%q, %v)", name, args)
+	}
+	if name, args := parseCallToolArgs(fallback{Name: "echo", Arguments: inner}); name != "echo" || !reflect.DeepEqual(args, any(inner)) {
+		t.Fatalf("fallback args parsed as (%q, %v)", name, args)
+	}
+	if name, args := parseCallToolArgs(nil); name != "" || args != nil {
+		t.Fatalf("nil args parsed as (%q, %v)", name, args)
+	}
+	if name, _ := parseCallToolArgs(map[string]any{"name": 123}); name != "" {
+		t.Fatalf("wrong-typed name parsed as %q", name)
+	}
+}
+
+func TestIntArg(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   any
+		want int
+	}{
+		{float64(5), 5},
+		{int(6), 6},
+		{int64(7), 7},
+		{json.Number("8"), 8},
+		{"bad", 0},
+		{nil, 0},
+	}
+	for _, tc := range cases {
+		if got := intArg(tc.in); got != tc.want {
+			t.Errorf("intArg(%v) = %d, want %d", tc.in, got, tc.want)
+		}
 	}
 }
 

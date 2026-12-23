@@ -355,15 +355,57 @@ func registerSearchToolsTool(upstream *transport.UpstreamServer, h *meta.Handler
 	)
 }
 
-func handleSearchTools(ctx context.Context, h *meta.Handler, args any) (domain.ToolResult, error) {
+func decodeArgs(args any, out any) {
+	b, _ := json.Marshal(args)
+	_ = json.Unmarshal(b, out)
+}
+
+func intArg(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case json.Number:
+		i, err := n.Int64()
+		if err == nil {
+			return int(i)
+		}
+	}
+	return 0
+}
+
+func parseSearchToolsArgs(args any) (string, int) {
+	if m, ok := args.(map[string]any); ok {
+		query, _ := m["query"].(string)
+		return query, intArg(m["limit"])
+	}
 	var p struct {
 		Query string `json:"query"`
 		Limit int    `json:"limit"`
 	}
-	b, _ := json.Marshal(args)
-	_ = json.Unmarshal(b, &p)
+	decodeArgs(args, &p)
+	return p.Query, p.Limit
+}
 
-	res, err := h.SearchTools(ctx, p.Query, p.Limit)
+func parseCallToolArgs(args any) (string, any) {
+	if m, ok := args.(map[string]any); ok {
+		name, _ := m["name"].(string)
+		return name, m["arguments"]
+	}
+	var p struct {
+		Name      string `json:"name"`
+		Arguments any    `json:"arguments"`
+	}
+	decodeArgs(args, &p)
+	return p.Name, p.Arguments
+}
+
+func handleSearchTools(ctx context.Context, h *meta.Handler, args any) (domain.ToolResult, error) {
+	query, limit := parseSearchToolsArgs(args)
+	res, err := h.SearchTools(ctx, query, limit)
 	if err != nil {
 		return transport.ResultError(err), nil
 	}
@@ -397,16 +439,10 @@ func registerCallToolTool(upstream *transport.UpstreamServer, h *meta.Handler) {
 }
 
 func handleCallTool(ctx context.Context, h *meta.Handler, args any) (domain.ToolResult, error) {
-	var p struct {
-		Name      string `json:"name"`
-		Arguments any    `json:"arguments"`
-	}
-	b, _ := json.Marshal(args)
-	_ = json.Unmarshal(b, &p)
-
-	res, err := h.InvokeTool(ctx, p.Name, p.Arguments)
+	name, arguments := parseCallToolArgs(args)
+	res, err := h.InvokeTool(ctx, name, arguments)
 	if err != nil {
-		return transport.ResultError(toolCallError(err, p.Name)), nil
+		return transport.ResultError(toolCallError(err, name)), nil
 	}
 	return res, nil
 }
