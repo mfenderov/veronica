@@ -2,7 +2,10 @@ package llmdomain
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +35,10 @@ func (fakeProvider) Messages(context.Context, AttemptRequest) (*UpstreamResponse
 }
 func (fakeProvider) ListModels(context.Context) ([]ModelInfo, error)     { return nil, nil }
 func (fakeProvider) CountTokens(context.Context, []byte) ([]byte, error) { return nil, nil }
+func (fakeProvider) CredentialDigest(context.Context) (string, error) {
+	return DigestToken([]byte("token")), nil
+}
+func (fakeProvider) RefreshToken(context.Context) error { return nil }
 
 func TestFakeProviderSatisfiesInterfaces(t *testing.T) {
 	t.Parallel()
@@ -41,5 +48,37 @@ func TestFakeProviderSatisfiesInterfaces(t *testing.T) {
 	}
 	if _, ok := p.(CountTokensHandler); !ok {
 		t.Fatal("fakeProvider should satisfy CountTokensHandler")
+	}
+}
+
+func TestFakeProviderOptionalInterfaces(t *testing.T) {
+	t.Parallel()
+	var p Provider = fakeProvider{}
+	if _, ok := p.(CredentialDigester); !ok {
+		t.Fatal("fakeProvider should satisfy CredentialDigester")
+	}
+	if _, ok := p.(TokenRefresher); !ok {
+		t.Fatal("fakeProvider should satisfy TokenRefresher")
+	}
+}
+
+func TestDigestToken(t *testing.T) {
+	t.Parallel()
+	credential := []byte("abc")
+	sum := sha256.Sum256(credential)
+	want := hex.EncodeToString(sum[:16])
+	got := DigestToken(credential)
+	if got != want {
+		t.Errorf("DigestToken(%q) = %q, want %q", credential, got, want)
+	}
+	if len(got) != 32 {
+		t.Errorf("len(DigestToken(%q)) = %d, want 32", credential, len(got))
+	}
+	if DigestToken([]byte("one")) == DigestToken([]byte("two")) {
+		t.Error("DigestToken produced the same digest for different inputs")
+	}
+	raw := "secret-credential-value"
+	if digest := DigestToken([]byte(raw)); strings.Contains(digest, raw) {
+		t.Errorf("DigestToken leaked raw credential in %q", digest)
 	}
 }

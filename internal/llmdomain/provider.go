@@ -2,6 +2,8 @@ package llmdomain
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,13 @@ import (
 
 // ErrInvalidTarget is returned when a provider/model target is malformed.
 var ErrInvalidTarget = errors.New("invalid provider/model target")
+
+// DigestToken returns the first 16 bytes of the SHA-256 digest of credential as
+// hex. The result is 32 characters and never reversible.
+func DigestToken(credential []byte) string {
+	sum := sha256.Sum256(credential)
+	return hex.EncodeToString(sum[:16])
+}
 
 // ParseTarget splits a "<provider>/<model>" target on the first slash so model
 // IDs may contain further slashes.
@@ -73,4 +82,14 @@ type ModelsLister interface {
 // CountTokensHandler counts tokens for a provider request body.
 type CountTokensHandler interface {
 	CountTokens(ctx context.Context, body []byte) ([]byte, error)
+}
+
+// CredentialDigester reports a stable digest of a provider credential.
+type CredentialDigester interface {
+	CredentialDigest(ctx context.Context) (string, error)
+}
+
+// TokenRefresher refreshes a provider credential.
+type TokenRefresher interface {
+	RefreshToken(ctx context.Context) error
 }
