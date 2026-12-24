@@ -32,14 +32,14 @@ const (
 
 // Cooldown is a timed suppression for a provider credential, optionally scoped to one model.
 type Cooldown struct {
-	Zone        Zone
-	Provider    string
-	TokenDigest string
-	ModelID     string
-	Kind        CooldownKind
-	Reason      string
-	Until       time.Time
-	UpdatedAt   time.Time
+	Zone        Zone         `json:"zone"`
+	Provider    string       `json:"provider"`
+	TokenDigest string       `json:"token_digest"`
+	ModelID     string       `json:"model_id"`
+	Kind        CooldownKind `json:"kind"`
+	Reason      string       `json:"reason"`
+	Until       time.Time    `json:"until"`
+	UpdatedAt   time.Time    `json:"updated_at"`
 }
 
 // CooldownQuery identifies a cooldown row. An empty ModelID matches the

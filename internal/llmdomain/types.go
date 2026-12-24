@@ -60,25 +60,25 @@ type ModelCacheEntry struct {
 
 // RequestLog is one content-free record of an upstream attempt.
 type RequestLog struct {
-	ID                int64
-	RequestID         string
-	AttemptIndex      int
-	FallbackFrom      string
-	UpstreamRequestID string
-	Timestamp         time.Time
-	Zone              Zone
-	Provider          string
-	Model             string
-	StatusCode        int
-	FailureClass      FailureClass
-	TTFTMs            int64
-	DurationMs        int64
-	InputTokens       int64
-	CachedInputTokens int64
-	CacheWriteTokens  int64
-	OutputTokens      int64
-	ReasoningTokens   int64
-	InputUnreported   bool
-	OutputUnreported  bool
-	CostUSD           *float64
+	ID                int64        `json:"id"`
+	RequestID         string       `json:"request_id"`
+	AttemptIndex      int          `json:"attempt_index"`
+	FallbackFrom      string       `json:"fallback_from"`
+	UpstreamRequestID string       `json:"upstream_request_id"`
+	Timestamp         time.Time    `json:"ts"`
+	Zone              Zone         `json:"zone"`
+	Provider          string       `json:"provider"`
+	Model             string       `json:"model"`
+	StatusCode        int          `json:"status_code"`
+	FailureClass      FailureClass `json:"failure_class"`
+	TTFTMs            int64        `json:"ttft_ms"`
+	DurationMs        int64        `json:"duration_ms"`
+	InputTokens       int64        `json:"input_tokens"`
+	CachedInputTokens int64        `json:"cached_input_tokens"`
+	CacheWriteTokens  int64        `json:"cache_write_tokens"`
+	OutputTokens      int64        `json:"output_tokens"`
+	ReasoningTokens   int64        `json:"reasoning_tokens"`
+	InputUnreported   bool         `json:"input_unreported"`
+	OutputUnreported  bool         `json:"output_unreported"`
+	CostUSD           *float64     `json:"cost_usd"`
 }
