@@ -394,3 +394,462 @@ func TestLoadReadError(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestDecodeOpenCodeGoDefaults(t *testing.T) {
+	t.Parallel()
+	if DefaultOpenCodeGoBaseURL != "https://opencode.ai/inference/go/anthropic" {
+		t.Fatalf("DefaultOpenCodeGoBaseURL = %q", DefaultOpenCodeGoBaseURL)
+	}
+	cfg, err := Decode([]byte(`
+zones:
+  work: {}
+providers:
+  oc:
+    dialect: opencodego
+    zone: work
+    credential:
+      secret: api_key
+`))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	provider := cfg.Providers["oc"]
+	if provider.BaseURL != DefaultOpenCodeGoBaseURL {
+		t.Fatalf("base_url = %q, want %q", provider.BaseURL, DefaultOpenCodeGoBaseURL)
+	}
+	if provider.FetchMetadata {
+		t.Fatal("fetch_metadata = true, want default false")
+	}
+}
+
+func TestDecodeOpenCodeGoCredentialCommand(t *testing.T) {
+	t.Parallel()
+	const allow = "allowed_credential_commands: [\"/usr/local/bin/oc\"]\n"
+	tests := []struct {
+		name     string
+		allow    string
+		cred     string
+		wantErr  string
+		forbid   string
+		wantArgs []string
+	}{
+		{
+			name:     "allowlisted command",
+			allow:    allow,
+			cred:     "      command: [\"/usr/local/bin/oc\", \"--credential\"]\n",
+			wantArgs: []string{"/usr/local/bin/oc", "--credential"},
+		},
+		{
+			name:    "command not in allowlist",
+			allow:   allow,
+			cred:    "      command: [\"/usr/bin/other\"]\n",
+			wantErr: "allowlist",
+			forbid:  "/usr/bin/other",
+		},
+		{
+			name:    "empty allowlist",
+			allow:   "allowed_credential_commands: []\n",
+			cred:    "      command: [\"/usr/local/bin/oc\"]\n",
+			wantErr: "allowlist",
+			forbid:  "/usr/local/bin/oc",
+		},
+		{
+			name:    "missing allowlist",
+			cred:    "      command: [\"/usr/local/bin/oc\"]\n",
+			wantErr: "allowlist",
+			forbid:  "/usr/local/bin/oc",
+		},
+		{
+			name:    "secret and command",
+			allow:   allow,
+			cred:    "      secret: api_key\n      command: [\"/usr/local/bin/oc\"]\n",
+			wantErr: "exactly one",
+		},
+		{
+			name:    "neither secret nor command",
+			cred:    "      secret: \"\"\n",
+			wantErr: "exactly one",
+		},
+		{
+			name:    "empty argv0",
+			allow:   allow,
+			cred:    "      command: [\"\"]\n",
+			wantErr: "command[0]",
+		},
+		{
+			name:    "carriage return in arg",
+			allow:   allow,
+			cred:    "      command: [\"/usr/local/bin/oc\", \"bad\\rarg\"]\n",
+			wantErr: "NUL, CR, or LF",
+			forbid:  "bad",
+		},
+		{
+			name:    "line feed in arg",
+			allow:   allow,
+			cred:    "      command: [\"/usr/local/bin/oc\", \"bad\\narg\"]\n",
+			wantErr: "NUL, CR, or LF",
+			forbid:  "bad",
+		},
+		{
+			name:    "nul in arg",
+			allow:   allow,
+			cred:    "      command: [\"/usr/local/bin/oc\", \"bad\\0arg\"]\n",
+			wantErr: "NUL, CR, or LF",
+			forbid:  "bad",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data := tt.allow + "zones:\n  work: {}\nproviders:\n  oc:\n    dialect: opencodego\n    zone: work\n    credential:\n" + tt.cred
+			cfg, err := Decode([]byte(data))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want error containing %q", err, tt.wantErr)
+				}
+				if tt.forbid != "" && strings.Contains(err.Error(), tt.forbid) {
+					t.Fatalf("err = %v, must not echo command args", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			got := cfg.Providers["oc"].Credential
+			if !slices.Equal(got.Command, tt.wantArgs) || got.Secret != "" {
+				t.Fatalf("credential = %+v, want command %v", got, tt.wantArgs)
+			}
+		})
+	}
+}
+
+func TestDecodeOpenCodeGoRejectsOAuth(t *testing.T) {
+	t.Parallel()
+	_, err := Decode([]byte(`
+zones:
+  work: {}
+providers:
+  oc:
+    dialect: opencodego
+    zone: work
+    credential:
+      secret: api_key
+    oauth:
+      client_id: x
+`))
+	if err == nil || !strings.Contains(err.Error(), "oauth") {
+		t.Fatalf("err = %v, want oauth rejection", err)
+	}
+}
+
+func TestDecodeOpenCodeGoRejectsInvalidBaseURL(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		baseURL string
+	}{
+		{"non-loopback http", "http://example.com"},
+		{"userinfo", "https://user:secret@opencode.ai/inference/go/anthropic"},
+		{"query", "https://opencode.ai/inference/go/anthropic?token=secret"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data := "zones:\n  work: {}\nproviders:\n  oc:\n    dialect: opencodego\n    zone: work\n    base_url: " + tt.baseURL + "\n    credential:\n      secret: api_key\n"
+			_, err := Decode([]byte(data))
+			if err == nil {
+				t.Fatal("expected base_url error")
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("err = %v leaked base_url credentials", err)
+			}
+		})
+	}
+}
+
+func TestDecodeOpenCodeGoFetchMetadataGate(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		baseURL       string
+		fetchMetadata bool
+		wantErr       string
+	}{
+		{"default with fetch_metadata", "", true, ""},
+		{"trailing slash default with fetch_metadata", "    base_url: https://opencode.ai/inference/go/anthropic/\n", true, ""},
+		{"custom with fetch_metadata", "    base_url: https://example.com\n", true, "fetch_metadata"},
+		{"custom without fetch_metadata", "    base_url: https://example.com\n", false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fetchLine := "    fetch_metadata: false\n"
+			if tt.fetchMetadata {
+				fetchLine = "    fetch_metadata: true\n"
+			}
+			data := "zones:\n  work: {}\nproviders:\n  oc:\n    dialect: opencodego\n    zone: work\n" +
+				tt.baseURL + fetchLine + "    credential:\n      secret: api_key\n"
+			cfg, err := Decode([]byte(data))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want error containing %q", err, tt.wantErr)
+				}
+				if strings.Contains(err.Error(), "example.com") {
+					t.Fatalf("err = %v must not echo base_url", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if cfg.Providers["oc"].FetchMetadata != tt.fetchMetadata {
+				t.Fatalf("fetch_metadata = %v, want %v", cfg.Providers["oc"].FetchMetadata, tt.fetchMetadata)
+			}
+		})
+	}
+}
+
+func TestDecodeGitHubCopilot(t *testing.T) {
+	t.Parallel()
+	if DefaultGitHubBaseURL != "https://github.com" {
+		t.Fatalf("DefaultGitHubBaseURL = %q", DefaultGitHubBaseURL)
+	}
+	const base = `
+zones:
+  work: {}
+providers:
+  copilot:
+    dialect: githubcopilot
+    zone: work
+`
+	const secret = "    credential:\n      secret: api_key\n"
+	tests := []struct {
+		name     string
+		prefix   string
+		provider string
+		wantErr  string
+		forbid   string
+		check    func(*testing.T, ProviderConfig)
+	}{
+		{
+			name:     "default base_url",
+			provider: secret,
+			check: func(t *testing.T, p ProviderConfig) {
+				if p.BaseURL != DefaultGitHubBaseURL || p.OAuth != nil || p.FetchMetadata {
+					t.Fatalf("provider = %+v", p)
+				}
+			},
+		},
+		{
+			name:     "ghe host",
+			provider: "    base_url: https://acme.ghe.com\n" + secret,
+			check: func(t *testing.T, p ProviderConfig) {
+				if p.BaseURL != "https://acme.ghe.com" {
+					t.Fatalf("base_url = %q", p.BaseURL)
+				}
+			},
+		},
+		{
+			name:     "explicit 443 port",
+			provider: "    base_url: https://github.com:443\n" + secret,
+		},
+		{
+			name:     "oauth client id",
+			provider: secret + "    oauth:\n      client_id: \"x\"\n",
+			check: func(t *testing.T, p ProviderConfig) {
+				if p.OAuth == nil || p.OAuth.ClientID != "x" {
+					t.Fatalf("oauth = %+v", p.OAuth)
+				}
+			},
+		},
+		{
+			name:     "http scheme",
+			provider: "    base_url: http://github.com\n" + secret,
+			wantErr:  "https",
+		},
+		{
+			name:     "nested ghe label",
+			provider: "    base_url: https://sub.acme.ghe.com\n" + secret,
+			wantErr:  "host",
+			forbid:   "sub.acme.ghe.com",
+		},
+		{
+			name:     "non-443 port",
+			provider: "    base_url: https://github.com:8443\n" + secret,
+			wantErr:  "port",
+		},
+		{
+			name:     "userinfo",
+			provider: "    base_url: https://user:pass@github.com\n" + secret,
+			wantErr:  "credentials",
+			forbid:   "pass",
+		},
+		{
+			name:     "query",
+			provider: "    base_url: https://github.com/?token=secretquery\n" + secret,
+			wantErr:  "query or fragment",
+			forbid:   "secretquery",
+		},
+		{
+			name:     "fragment",
+			provider: "    base_url: https://github.com/#secretfrag\n" + secret,
+			wantErr:  "query or fragment",
+			forbid:   "secretfrag",
+		},
+		{
+			name:     "lookalike host",
+			provider: "    base_url: https://evilgithubcopilot.com\n" + secret,
+			wantErr:  "host",
+		},
+		{
+			name:     "non-empty command",
+			prefix:   "allowed_credential_commands: [\"/usr/local/bin/oc\"]\n",
+			provider: "    credential:\n      secret: api_key\n      command: [\"/usr/local/bin/oc\"]\n",
+			wantErr:  "credential.command",
+		},
+		{
+			name:     "empty secret",
+			provider: "    credential:\n      secret: \"\"\n",
+			wantErr:  "credential.secret",
+		},
+		{
+			name:     "empty oauth client id",
+			provider: secret + "    oauth:\n      client_id: \"\"\n",
+			wantErr:  "oauth.client_id",
+		},
+		{
+			name:     "fetch metadata true",
+			provider: secret + "    fetch_metadata: true\n",
+			wantErr:  "fetch_metadata",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := Decode([]byte(tt.prefix + base + tt.provider))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want error containing %q", err, tt.wantErr)
+				}
+				if tt.forbid != "" && strings.Contains(err.Error(), tt.forbid) {
+					t.Fatalf("err = %v must not echo base_url", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if tt.check != nil {
+				tt.check(t, cfg.Providers["copilot"])
+			}
+		})
+	}
+}
+
+func TestDecodeAnthropicCompatRejectsSlice3Options(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "oauth",
+			data: minimalYAML + "    oauth:\n      client_id: x\n",
+			want: "oauth",
+		},
+		{
+			name: "fetch_metadata",
+			data: minimalYAML + "    fetch_metadata: true\n",
+			want: "fetch_metadata",
+		},
+		{
+			name: "credential command",
+			data: strings.Replace(minimalYAML, "      secret: api_key\n", "      secret: api_key\n      command: [\"/bin/true\"]\n", 1),
+			want: "credential.command",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Decode([]byte(tt.data))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err = %v, want error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDecodeRejectsUnknownDialectListsSupported(t *testing.T) {
+	t.Parallel()
+	_, err := Decode([]byte(strings.Replace(minimalYAML, "anthropiccompat", "bogus", 1)))
+	if err == nil {
+		t.Fatal("expected unknown dialect error")
+	}
+	for _, dialect := range []string{DialectAnthropicCompat, DialectOpenCodeGo, DialectGitHubCopilot} {
+		if !strings.Contains(err.Error(), dialect) {
+			t.Fatalf("err = %v, want supported dialect %q", err, dialect)
+		}
+	}
+}
+
+func TestDecodeRejectsUnknownKeysInSlice3Config(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "provider",
+			data: `
+zones:
+  work: {}
+providers:
+  oc:
+    dialect: opencodego
+    zone: work
+    bogus_provider_key: true
+    credential:
+      secret: api_key
+`,
+		},
+		{
+			name: "credential",
+			data: `
+zones:
+  work: {}
+providers:
+  oc:
+    dialect: opencodego
+    zone: work
+    credential:
+      secret: api_key
+      bogus_credential_key: true
+`,
+		},
+		{
+			name: "oauth",
+			data: `
+zones:
+  work: {}
+providers:
+  copilot:
+    dialect: githubcopilot
+    zone: work
+    credential:
+      secret: api_key
+    oauth:
+      client_id: x
+      bogus_oauth_key: true
+`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Decode([]byte(tt.data)); err == nil {
+				t.Fatal("expected unknown key error")
+			}
+		})
+	}
+}
