@@ -394,6 +394,13 @@ func validateGitHubBaseURL(raw string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateGitHubBaseURLParts(u); err != nil {
+		return err
+	}
+	return rejectNonRootPath(u)
+}
+
+func validateGitHubBaseURLParts(u *url.URL) error {
 	if !strings.EqualFold(u.Scheme, "https") {
 		return errors.New("base_url scheme must be https")
 	}
@@ -402,6 +409,13 @@ func validateGitHubBaseURL(raw string) error {
 	}
 	if !isGitHubBaseHost(u.Hostname()) {
 		return errors.New("base_url host must be github.com or a single-label .ghe.com host")
+	}
+	return nil
+}
+
+func rejectNonRootPath(u *url.URL) error {
+	if (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return errors.New("base_url must not include a path")
 	}
 	return nil
 }

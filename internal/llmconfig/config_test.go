@@ -650,6 +650,14 @@ providers:
 			},
 		},
 		{
+			name:     "root path with trailing slash",
+			provider: "    base_url: https://github.com/\n" + secret,
+		},
+		{
+			name:     "ghe root path with trailing slash",
+			provider: "    base_url: https://acme.ghe.com/\n" + secret,
+		},
+		{
 			name:     "explicit 443 port",
 			provider: "    base_url: https://github.com:443\n" + secret,
 		},
@@ -700,6 +708,24 @@ providers:
 			name:     "lookalike host",
 			provider: "    base_url: https://evilgithubcopilot.com\n" + secret,
 			wantErr:  "host",
+		},
+		{
+			name:     "github non-root path",
+			provider: "    base_url: https://github.com/org/repo\n" + secret,
+			wantErr:  "must not include a path",
+			forbid:   "org/repo",
+		},
+		{
+			name:     "ghe non-root path",
+			provider: "    base_url: https://acme.ghe.com/foo\n" + secret,
+			wantErr:  "must not include a path",
+			forbid:   "foo",
+		},
+		{
+			name:     "escaped path",
+			provider: "    base_url: https://github.com/%2Ffoo\n" + secret,
+			wantErr:  "must not include a path",
+			forbid:   "foo",
 		},
 		{
 			name:     "non-empty command",
