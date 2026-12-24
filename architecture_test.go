@@ -88,6 +88,6 @@ func TestArchitecture(t *testing.T) {
 
 		// CLI wiring for the standalone veronica-llm binary
 		goarch.Layer("llmcli", "internal/llmcli").
-			MayOnlyImport("internal/llmdomain", "internal/llmstore", "internal/secret"),
+			MayOnlyImport("internal/llmdomain", "internal/llmstore", "internal/secret", "internal/httpkit", "internal/osutil", "internal/llmconfig", "internal/llmengine", "internal/llmprovider/anthropiccompat"),
 	)
 }

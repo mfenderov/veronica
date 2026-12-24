@@ -1,0 +1,653 @@
+package llmcli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mfenderov/veronica/internal/llmdomain"
+	"github.com/mfenderov/veronica/internal/osutil"
+)
+
+const testProviderSecret = "hf-token"
+
+const testSSEBody = `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":7}}
+
+`
+
+type fakeUpstream struct {
+	mu          sync.Mutex
+	auth        string
+	model       string
+	messagesHit atomic.Int64
+	modelsHit   atomic.Int64
+}
+
+func newFakeUpstream(t *testing.T) (*fakeUpstream, *httptest.Server) {
+	t.Helper()
+	fake := &fakeUpstream{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/messages", fake.handleMessages)
+	mux.HandleFunc("GET /v1/models", fake.handleModels)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return fake, srv
+}
+
+func (f *fakeUpstream) handleMessages(w http.ResponseWriter, r *http.Request) {
+	f.messagesHit.Add(1)
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.auth = r.Header.Get("Authorization")
+	f.model = payload.Model
+	f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer "+testProviderSecret {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, testSSEBody)
+}
+
+func (f *fakeUpstream) handleModels(w http.ResponseWriter, r *http.Request) {
+	f.modelsHit.Add(1)
+	if r.Header.Get("Authorization") != "Bearer "+testProviderSecret {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"data":[{"id":"Fast"},{"id":"Smart"}]}`)
+}
+
+func (f *fakeUpstream) lastMessageRequest() (string, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.auth, f.model
+}
+
+func minimalLLMConfig(addr, baseURL string) string {
+	return fmt.Sprintf(`server:
+  addr: %q
+zones:
+  work: {}
+providers:
+  hf:
+    dialect: anthropiccompat
+    zone: work
+    base_url: %s
+    credential:
+      secret: api_key
+`, addr, baseURL)
+}
+
+func writeLLMConfig(t *testing.T, dir, content string) {
+	t.Helper()
+	writeTestFile(t, filepath.Join(dir, "llm.yaml"), content, 0o600)
+}
+
+func runtimeTestOpts(t *testing.T, dir string) globalOptions {
+	t.Helper()
+	return globalOptions{configDir: dir, keyFile: writeTestKeyFile(t, dir)}
+}
+
+type httpResult struct {
+	status int
+	header http.Header
+	body   string
+}
+
+func doRequest(t *testing.T, method, url, body string, headers map[string]string) httpResult {
+	t.Helper()
+	var payload io.Reader
+	if body != "" {
+		payload = strings.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, url, payload)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	return httpResult{status: resp.StatusCode, header: resp.Header, body: string(data)}
+}
+
+func assertNoDatabase(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("database %s created before validation: %v", path, err)
+	}
+}
+
+func TestServeMissingLLMConfigFails(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	out, err := runCLI(t, dir, "", "serve", "--config-dir", dir)
+	if err == nil {
+		t.Fatalf("serve without llm.yaml succeeded: %q", out)
+	}
+	if !strings.Contains(err.Error(), "llm.yaml") {
+		t.Fatalf("error = %v, want llm.yaml missing error", err)
+	}
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoDatabase(t, paths.DB)
+}
+
+func TestServeRefusesNonLoopbackWithoutGatewayToken(t *testing.T) {
+	dir := t.TempDir()
+	writeLLMConfig(t, dir, minimalLLMConfig("0.0.0.0:0", "https://example.com"))
+	t.Setenv(osutil.GatewayTokenEnv, "")
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir}, "test", "")
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("buildServeRuntime on non-loopback without gateway token succeeded")
+	}
+	if !strings.Contains(err.Error(), "gateway token") {
+		t.Fatalf("error = %v, want gateway token error", err)
+	}
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoDatabase(t, paths.DB)
+}
+
+func TestServeRuntimeServesMessagesHealthAndModels(t *testing.T) {
+	t.Parallel()
+	upstream, upstreamSrv := newFakeUpstream(t)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, fmt.Sprintf(`server:
+  addr: "127.0.0.1:0"
+zones:
+  work: {}
+providers:
+  hf:
+    dialect: anthropiccompat
+    zone: work
+    base_url: %s
+    credential:
+      secret: api_key
+aliases:
+  work:
+    smart:
+      target: hf/Smart
+      fallbacks:
+        - hf/Fast
+`, upstreamSrv.URL))
+
+	store, err := openStore(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	if err := store.PutSecret(t.Context(), "hf", "api_key", []byte(testProviderSecret)); err != nil {
+		t.Fatalf("PutSecret: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	messages := doRequest(t, http.MethodPost, ts.URL+"/z/work/v1/messages",
+		`{"model":"hf/Smart","stream":true,"messages":[]}`,
+		map[string]string{"Content-Type": "application/json"})
+	if messages.status != http.StatusOK {
+		t.Fatalf("messages status = %d, want 200: %s", messages.status, messages.body)
+	}
+	if !strings.Contains(messages.body, "message_start") {
+		t.Fatalf("messages body missing message_start: %q", messages.body)
+	}
+	if !strings.Contains(messages.header.Get("Cache-Control"), "no-store") {
+		t.Fatalf("Cache-Control = %q, want no-store", messages.header.Get("Cache-Control"))
+	}
+	auth, model := upstream.lastMessageRequest()
+	if auth != "Bearer "+testProviderSecret {
+		t.Fatalf("upstream Authorization = %q, want Bearer token", auth)
+	}
+	if model != "Smart" {
+		t.Fatalf("upstream model = %q, want Smart", model)
+	}
+	if upstream.messagesHit.Load() != 1 {
+		t.Fatalf("upstream messages hits = %d, want 1", upstream.messagesHit.Load())
+	}
+
+	health := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", nil)
+	if health.status != http.StatusOK {
+		t.Fatalf("healthz status = %d, want 200", health.status)
+	}
+	ready := doRequest(t, http.MethodGet, ts.URL+"/readyz", "", nil)
+	if ready.status != http.StatusOK {
+		t.Fatalf("readyz status = %d, want 200: %s", ready.status, ready.body)
+	}
+	if !strings.Contains(ready.body, `"llm":"ok"`) || !strings.Contains(ready.body, `"providers_by_zone":{"work":1}`) {
+		t.Fatalf("readyz body = %q, want llm ok and work provider count 1", ready.body)
+	}
+
+	models := doRequest(t, http.MethodGet, ts.URL+"/z/work/v1/models", "", nil)
+	if models.status != http.StatusOK {
+		t.Fatalf("models status = %d, want 200: %s", models.status, models.body)
+	}
+	for _, want := range []string{"hf/Fast", "hf/Smart"} {
+		if !strings.Contains(models.body, want) {
+			t.Fatalf("models body %q missing %q", models.body, want)
+		}
+	}
+	if upstream.modelsHit.Load() != 1 {
+		t.Fatalf("upstream models hits = %d, want 1", upstream.modelsHit.Load())
+	}
+	modelsAgain := doRequest(t, http.MethodGet, ts.URL+"/z/work/v1/models", "", nil)
+	if modelsAgain.status != http.StatusOK {
+		t.Fatalf("second models status = %d, want 200: %s", modelsAgain.status, modelsAgain.body)
+	}
+	if upstream.modelsHit.Load() != 1 {
+		t.Fatalf("upstream models hits after second call = %d, want 1", upstream.modelsHit.Load())
+	}
+
+	ts.Close()
+	if err := rt.Close(); err != nil {
+		t.Fatalf("close runtime before log read: %v", err)
+	}
+	readStore, err := openStore(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = readStore.Close() }()
+	logs, err := readStore.RecentRequestLogs(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("RecentRequestLogs: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("recent logs = %d, want 1: %+v", len(logs), logs)
+	}
+	row := logs[0]
+	if row.Zone != llmdomain.Zone("work") || row.Provider != "hf" || row.Model != "Smart" {
+		t.Fatalf("log target = %s/%s/%s, want work/hf/Smart", row.Zone, row.Provider, row.Model)
+	}
+	if row.StatusCode != http.StatusOK {
+		t.Fatalf("log status = %d, want 200", row.StatusCode)
+	}
+	if row.InputTokens != 10 || row.CachedInputTokens != 4 || row.CacheWriteTokens != 2 || row.OutputTokens != 7 {
+		t.Fatalf("log usage = in:%d cached:%d write:%d out:%d, want 10/4/2/7",
+			row.InputTokens, row.CachedInputTokens, row.CacheWriteTokens, row.OutputTokens)
+	}
+	if row.CostUSD != nil {
+		t.Fatalf("log CostUSD = %v, want nil", *row.CostUSD)
+	}
+}
+
+func TestServeRuntimeMissingCredentialFailsClosed(t *testing.T) {
+	t.Parallel()
+	upstream, upstreamSrv := newFakeUpstream(t)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, minimalLLMConfig("127.0.0.1:0", upstreamSrv.URL))
+
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		_ = rt.Close()
+	})
+
+	resp := doRequest(t, http.MethodPost, ts.URL+"/z/work/v1/messages",
+		`{"model":"hf/Smart","messages":[]}`,
+		map[string]string{"Content-Type": "application/json"})
+	if resp.status != http.StatusUnauthorized {
+		t.Fatalf("messages status = %d, want 401: %s", resp.status, resp.body)
+	}
+	if !strings.Contains(resp.body, "authentication_error") {
+		t.Fatalf("messages body = %q, want authentication_error", resp.body)
+	}
+	if upstream.messagesHit.Load() != 0 {
+		t.Fatalf("upstream dialed %d times without stored credential", upstream.messagesHit.Load())
+	}
+
+	ts.Close()
+	if err := rt.Close(); err != nil {
+		t.Fatalf("close runtime before log read: %v", err)
+	}
+	readStore, err := openStore(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = readStore.Close() }()
+	logs, err := readStore.RecentRequestLogs(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("RecentRequestLogs: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("recent logs = %d, want 1: %+v", len(logs), logs)
+	}
+	row := logs[0]
+	if row.Zone != llmdomain.Zone("work") || row.Provider != "hf" || row.Model != "Smart" {
+		t.Fatalf("log target = %s/%s/%s, want work/hf/Smart", row.Zone, row.Provider, row.Model)
+	}
+	if row.StatusCode != http.StatusUnauthorized || row.FailureClass != llmdomain.FailureAuthInvalid {
+		t.Fatalf("log status/class = %d/%s, want 401/%s", row.StatusCode, row.FailureClass, llmdomain.FailureAuthInvalid)
+	}
+}
+
+func TestServeLoopbackGuardRejectsEvilHost(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeLLMConfig(t, dir, minimalLLMConfig("127.0.0.1:0", "https://example.com"))
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir}, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		host   string
+		origin string
+		want   int
+	}{
+		{name: "evil host", method: http.MethodPost, path: "/z/work/v1/messages", host: "evil.com", want: http.StatusForbidden},
+		{name: "evil localhost host", method: http.MethodPost, path: "/z/work/v1/messages", host: "evil.localhost", want: http.StatusForbidden},
+		{name: "null origin", method: http.MethodGet, path: "/healthz", origin: "null", want: http.StatusForbidden},
+		{name: "evil origin", method: http.MethodGet, path: "/healthz", origin: "http://evil.com", want: http.StatusForbidden},
+		{name: "evil localhost origin", method: http.MethodGet, path: "/healthz", origin: "http://foo.localhost", want: http.StatusForbidden},
+		{name: "missing origin", method: http.MethodGet, path: "/healthz", want: http.StatusOK},
+		{name: "loopback origin", method: http.MethodGet, path: "/healthz", origin: "http://127.0.0.1:3000", want: http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body io.Reader
+			if tt.method == http.MethodPost {
+				body = strings.NewReader(`{"model":"hf/Smart","messages":[]}`)
+			}
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, "http://127.0.0.1"+tt.path, body)
+			if tt.host != "" {
+				req.Host = tt.host
+			}
+			if tt.origin != "" {
+				req.Header.Set("Origin", tt.origin)
+			}
+			rec := httptest.NewRecorder()
+			rt.Handler.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tt.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestServeNonLoopbackRequiresBearerToken(t *testing.T) {
+	dir := t.TempDir()
+	writeLLMConfig(t, dir, minimalLLMConfig("0.0.0.0:0", "https://example.com"))
+	t.Setenv(osutil.GatewayTokenEnv, "gateway-secret")
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir}, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	tests := []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{name: "missing token", want: http.StatusUnauthorized},
+		{name: "wrong token", header: "Bearer wrong", want: http.StatusUnauthorized},
+		{name: "valid token", header: "Bearer gateway-secret", want: http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/healthz", nil)
+			if tt.header != "" {
+				req.Header.Set("Authorization", tt.header)
+			}
+			rec := httptest.NewRecorder()
+			rt.Handler.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestServeBuildRuntimeRejectsCorruptConfig(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeLLMConfig(t, dir, "zones: [\n")
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir}, "test", "")
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("buildServeRuntime with corrupt config succeeded")
+	}
+	if !strings.Contains(err.Error(), "llm.yaml") {
+		t.Fatalf("error = %v, want llm.yaml error", err)
+	}
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoDatabase(t, paths.DB)
+}
+
+func TestServeBuildRuntimeRejectsInvalidKeyStore(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeLLMConfig(t, dir, minimalLLMConfig("127.0.0.1:0", "https://example.com"))
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir, keystore: "bogus"}, "test", "")
+	if err == nil {
+		_ = rt.Close()
+		t.Fatal("buildServeRuntime with invalid keystore succeeded")
+	}
+	if !strings.Contains(err.Error(), "keystore") {
+		t.Fatalf("error = %v, want keystore error", err)
+	}
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoDatabase(t, paths.DB)
+}
+
+func TestServeConfigPathOverride(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	customPath := filepath.Join(t.TempDir(), "custom.yaml")
+	writeTestFile(t, customPath, minimalLLMConfig("127.0.0.1:0", "https://example.com"), 0o600)
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir}, "test", customPath)
+	if err != nil {
+		t.Fatalf("buildServeRuntime with config override: %v", err)
+	}
+	if rt.Addr != "127.0.0.1:0" {
+		_ = rt.Close()
+		t.Fatalf("Addr = %q, want 127.0.0.1:0", rt.Addr)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("close runtime: %v", err)
+	}
+	_, err = runCLI(t, dir, "", "serve", "--config-dir", dir, "--config", filepath.Join(dir, "missing.yaml"))
+	if err == nil {
+		t.Fatal("serve with missing --config override succeeded")
+	}
+	if !strings.Contains(err.Error(), "missing.yaml") {
+		t.Fatalf("error = %v, want missing.yaml path", err)
+	}
+}
+
+func TestHTTPClientSettings(t *testing.T) {
+	t.Parallel()
+	streaming := newStreamingHTTPClient()
+	if streaming.Timeout != 0 {
+		t.Fatalf("streaming Timeout = %v, want 0", streaming.Timeout)
+	}
+	assertRejectsRedirects(t, streaming)
+	assertTransportSettings(t, streaming)
+
+	unary := newUnaryHTTPClient()
+	if unary.Timeout != 15*time.Second {
+		t.Fatalf("unary Timeout = %v, want 15s", unary.Timeout)
+	}
+	assertRejectsRedirects(t, unary)
+	assertTransportSettings(t, unary)
+}
+
+func assertRejectsRedirects(t *testing.T, client *http.Client) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/redirect", http.NoBody)
+	if err := client.CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func assertTransportSettings(t *testing.T, client *http.Client) {
+	t.Helper()
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", client.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("Proxy = nil, want ProxyFromEnvironment")
+	}
+	if !tr.DisableCompression {
+		t.Fatal("DisableCompression = false, want true")
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 = false, want true")
+	}
+	if tr.ResponseHeaderTimeout != 90*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 90s", tr.ResponseHeaderTimeout)
+	}
+	if tr.MaxIdleConns != 100 {
+		t.Fatalf("MaxIdleConns = %d, want 100", tr.MaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost != 16 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want 16", tr.MaxIdleConnsPerHost)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)
+	}
+}
+
+func TestRootCmdIncludesServe(t *testing.T) {
+	t.Parallel()
+	root := NewRootCmd("x")
+	found := false
+	for _, cmd := range root.Commands() {
+		if cmd.Name() != "serve" {
+			continue
+		}
+		found = true
+		if cmd.Flags().Lookup("config") == nil {
+			t.Fatal("serve command missing --config flag")
+		}
+		if cmd.PersistentFlags().Lookup("config") != nil {
+			t.Fatal("--config must be a local flag, not persistent on serve")
+		}
+	}
+	if !found {
+		t.Fatal("root command missing serve subcommand")
+	}
+	if root.PersistentFlags().Lookup("config") != nil {
+		t.Fatal("--config must not be a root persistent flag")
+	}
+}
+
+func TestRunServeReturnsListenError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = occupied.Close() }()
+	writeLLMConfig(t, dir, minimalLLMConfig(occupied.Addr().String(), "https://example.com"))
+	err = runServe(t.Context(), opts, "test", "")
+	if err == nil {
+		t.Fatal("runServe on occupied address succeeded")
+	}
+	if !strings.Contains(err.Error(), "listen") {
+		t.Fatalf("error = %v, want listen error", err)
+	}
+}
+
+func TestServeListenerShutsDownOnCancel(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- serveListener(ctx, ln, http.NotFoundHandler()) }()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serveListener = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveListener did not shut down after context cancellation")
+	}
+}
+
+func TestServeListenerReturnsServeError(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := serveListener(t.Context(), ln, http.NotFoundHandler()); err == nil {
+		t.Fatal("serveListener on closed listener = nil, want error")
+	}
+}

@@ -30,7 +30,7 @@ func NewRootCmd(version string) *cobra.Command {
 	root.PersistentFlags().StringVar(&opts.configDir, "config-dir", "", "configuration directory (default ~/.config/veronica)")
 	root.PersistentFlags().StringVar(&opts.keystore, "keystore", "", "keystore backend (auto, keychain, security-cli, secret-service, key-file)")
 	root.PersistentFlags().StringVar(&opts.keyFile, "key-file", "", "path to read-only 32-byte key file")
-	root.AddCommand(newVersionCmd(version), newSecretCmd(opts))
+	root.AddCommand(newVersionCmd(version), newSecretCmd(opts), newServeCmd(opts, version))
 	return root
 }
 
