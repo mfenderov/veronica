@@ -131,8 +131,8 @@ func TestDecodeBaseURLValidation(t *testing.T) {
 		{"relative URL", "/v1/messages", "https"},
 		{"empty URL", "", "https"},
 		{"empty host", "https://", "host"},
-		{"userinfo", "https://user:pass@example.com", "userinfo"},
-		{"malformed URL", "https://exa mple.com", "invalid"},
+		{"userinfo", "https://user:pass@example.com", "credentials"},
+		{"malformed URL", "https://exa mple.com", "not a valid absolute URL"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,6 +147,32 @@ func TestDecodeBaseURLValidation(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestDecodeBaseURLValidationDoesNotEchoCredentials(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		baseURL string
+	}{
+		{"userinfo", "https://user:supersecret@example.com"},
+		{"malformed userinfo", "https://user:supersecret@exa mple.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data := strings.Replace(minimalYAML, "https://ai-model-router-api.example.internal", tt.baseURL, 1)
+			_, err := Decode([]byte(data))
+			if err == nil {
+				t.Fatal("expected base_url error")
+			}
+			for _, secret := range []string{"supersecret", "user"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error %q leaked %q from base_url", err.Error(), secret)
+				}
 			}
 		})
 	}

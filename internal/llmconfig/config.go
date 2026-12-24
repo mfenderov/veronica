@@ -201,23 +201,23 @@ func (c *Config) validateProvider(id string, p ProviderConfig) error {
 func validateBaseURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("base_url %q is invalid: %w", raw, err)
+		return errors.New("base_url is not a valid absolute URL")
 	}
 	if u.User != nil {
-		return fmt.Errorf("base_url %q must not contain userinfo", raw)
+		return errors.New("base_url must not include credentials")
 	}
-	return validateBaseURLParts(raw, strings.ToLower(u.Scheme), u.Hostname())
+	return validateBaseURLParts(strings.ToLower(u.Scheme), u.Hostname())
 }
 
-func validateBaseURLParts(raw, scheme, host string) error {
+func validateBaseURLParts(scheme, host string) error {
 	if scheme != "https" && scheme != "http" {
-		return fmt.Errorf("base_url %q must use https (http is allowed only for loopback hosts)", raw)
+		return fmt.Errorf("base_url scheme %q is not supported (supported: https, or http for loopback hosts)", scheme)
 	}
 	if host == "" {
-		return fmt.Errorf("base_url %q must include a host", raw)
+		return errors.New("base_url must include a host")
 	}
 	if scheme == "http" && !isLoopbackHost(host) {
-		return fmt.Errorf("base_url %q: http is only allowed for loopback hosts", raw)
+		return fmt.Errorf("base_url scheme %q requires https except for loopback hosts", scheme)
 	}
 	return nil
 }
