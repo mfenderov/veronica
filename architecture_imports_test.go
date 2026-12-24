@@ -19,6 +19,9 @@ var externalImportRules = map[string][]string{
 		"github.com/mfenderov/veronica/internal/client",
 		"github.com/mfenderov/veronica/internal/llmmeta",
 		"github.com/mfenderov/veronica/internal/mcpapp",
+		"github.com/mfenderov/veronica/e2e",
+		// Temporary until Task 6 moves cmd/veronica tests into internal/mcpapp.
+		"github.com/mfenderov/veronica/cmd/veronica",
 	},
 }
 
@@ -60,6 +63,51 @@ func TestCheckExternalImportsNormalizesTestVariantIDs(t *testing.T) {
 	}
 }
 
+func TestCheckExternalImportsFlagsSubpackageViolations(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		importer string
+		imp      string
+	}{
+		{"mcp-go subpackage", "github.com/mfenderov/veronica/internal/llmengine", "github.com/mark3labs/mcp-go/mcp"},
+		{"sqlite subpackage", "github.com/mfenderov/veronica/internal/config", "modernc.org/sqlite/foo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pkgs := []*packages.Package{{
+				ID:      tt.importer,
+				PkgPath: tt.importer,
+				Imports: map[string]*packages.Package{tt.imp: {}},
+			}}
+			got := checkExternalImports(pkgs, externalImportRules)
+			if len(got) != 1 || !strings.Contains(got[0], tt.imp) {
+				t.Fatalf("violations = %v, want one %s violation", got, tt.imp)
+			}
+		})
+	}
+}
+
+func TestCheckExternalImportsAllowsListedImporterSubpackage(t *testing.T) {
+	t.Parallel()
+	pkgs := []*packages.Package{
+		{
+			ID:      "github.com/mfenderov/veronica/internal/mcpapp",
+			PkgPath: "github.com/mfenderov/veronica/internal/mcpapp",
+			Imports: map[string]*packages.Package{"github.com/mark3labs/mcp-go/mcp": {}},
+		},
+		{
+			ID:      "github.com/mfenderov/veronica/internal/llmstore",
+			PkgPath: "github.com/mfenderov/veronica/internal/llmstore",
+			Imports: map[string]*packages.Package{"modernc.org/sqlite/foo": {}},
+		},
+	}
+	if got := checkExternalImports(pkgs, externalImportRules); len(got) != 0 {
+		t.Fatalf("violations = %v, want none", got)
+	}
+}
+
 func TestExternalImports(t *testing.T) {
 	t.Parallel()
 	cfg := &packages.Config{
@@ -97,14 +145,21 @@ func checkExternalImports(pkgs []*packages.Package, allowed map[string][]string)
 	for _, p := range pkgs {
 		importer := normalizePackagePath(p.PkgPath, p.ID)
 		for imp := range p.Imports {
-			allowList, restricted := allowed[imp]
-			if !restricted {
+			root, restricted := restrictedRoot(imp, allowed)
+			if !restricted || slices.Contains(allowed[root], importer) {
 				continue
 			}
-			if !slices.Contains(allowList, importer) {
-				violations = append(violations, importer+" must not import "+imp)
-			}
+			violations = append(violations, importer+" must not import "+imp)
 		}
 	}
 	return violations
+}
+
+func restrictedRoot(imp string, allowed map[string][]string) (string, bool) {
+	for root := range allowed {
+		if imp == root || strings.HasPrefix(imp, root+"/") {
+			return root, true
+		}
+	}
+	return "", false
 }
