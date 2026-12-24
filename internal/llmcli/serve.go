@@ -242,18 +242,21 @@ func wrapServeHandler(handler http.Handler, loopback bool) http.Handler {
 
 func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, version string, loopback bool, gatewayToken string) (*llmengine.Engine, error) {
 	return llmengine.New(llmengine.Config{
-		Version:      version,
-		DefaultZone:  llmdomain.Zone(cfg.DefaultZone),
-		Zones:        cfg.ZoneList(),
-		Providers:    providers,
-		Aliases:      aliases,
-		Logs:         store,
-		ModelCache:   store,
-		Now:          time.Now,
-		MaxBodyBytes: cfg.Server.MaxBodyBytes,
-		ZoneTokens:   store,
-		GatewayToken: gatewayToken,
-		Loopback:     loopback,
+		Version:             version,
+		DefaultZone:         llmdomain.Zone(cfg.DefaultZone),
+		Zones:               cfg.ZoneList(),
+		Providers:           providers,
+		Aliases:             aliases,
+		Logs:                store,
+		ModelCache:          store,
+		Cooldowns:           store,
+		Now:                 time.Now,
+		MaxBodyBytes:        cfg.Server.MaxBodyBytes,
+		TTFTTimeout:         60 * time.Second,
+		MaxTransientRetries: 1,
+		ZoneTokens:          store,
+		GatewayToken:        gatewayToken,
+		Loopback:            loopback,
 	})
 }
 

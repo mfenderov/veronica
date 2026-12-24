@@ -31,37 +31,43 @@ var errUpstreamResponseTooLarge = errors.New("upstream response too large")
 
 // Config configures an Engine.
 type Config struct {
-	Version      string
-	DefaultZone  llmdomain.Zone
-	Zones        []llmdomain.Zone
-	Providers    []llmdomain.Provider
-	Aliases      map[llmdomain.Zone]map[string]Alias
-	Logs         llmdomain.RequestLogStore
-	ModelCache   llmdomain.ModelCacheStore
-	Now          func() time.Time
-	MaxBodyBytes int64
-	Readiness    func() Readiness
-	ZoneTokens   llmdomain.ZoneTokenStore
-	GatewayToken string
-	Loopback     bool
+	Version             string
+	DefaultZone         llmdomain.Zone
+	Zones               []llmdomain.Zone
+	Providers           []llmdomain.Provider
+	Aliases             map[llmdomain.Zone]map[string]Alias
+	Logs                llmdomain.RequestLogStore
+	ModelCache          llmdomain.ModelCacheStore
+	Cooldowns           llmdomain.CooldownStore
+	Now                 func() time.Time
+	MaxBodyBytes        int64
+	TTFTTimeout         time.Duration
+	MaxTransientRetries int
+	Readiness           func() Readiness
+	ZoneTokens          llmdomain.ZoneTokenStore
+	GatewayToken        string
+	Loopback            bool
 }
 
 // Engine routes requests, forwards upstream responses, and records attempt logs.
 type Engine struct {
-	version        string
-	defaultZone    llmdomain.Zone
-	zones          map[llmdomain.Zone]struct{}
-	providers      map[string]llmdomain.Provider
-	providerCounts map[string]int
-	aliases        map[llmdomain.Zone]map[string]Alias
-	logs           llmdomain.RequestLogStore
-	modelCache     llmdomain.ModelCacheStore
-	now            func() time.Time
-	maxBodyBytes   int64
-	readinessFn    func() Readiness
-	zoneTokens     llmdomain.ZoneTokenStore
-	gatewayToken   string
-	loopback       bool
+	version             string
+	defaultZone         llmdomain.Zone
+	zones               map[llmdomain.Zone]struct{}
+	providers           map[string]llmdomain.Provider
+	providerCounts      map[string]int
+	aliases             map[llmdomain.Zone]map[string]Alias
+	logs                llmdomain.RequestLogStore
+	modelCache          llmdomain.ModelCacheStore
+	cooldowns           llmdomain.CooldownStore
+	now                 func() time.Time
+	maxBodyBytes        int64
+	ttftTimeout         time.Duration
+	maxTransientRetries int
+	readinessFn         func() Readiness
+	zoneTokens          llmdomain.ZoneTokenStore
+	gatewayToken        string
+	loopback            bool
 }
 
 // New validates cfg and builds an Engine.
@@ -81,20 +87,23 @@ func New(cfg Config) (*Engine, error) {
 		return nil, err
 	}
 	return &Engine{
-		version:        cfg.Version,
-		defaultZone:    cfg.DefaultZone,
-		zones:          zones,
-		providers:      providers,
-		providerCounts: counts,
-		aliases:        cfg.Aliases,
-		logs:           cfg.Logs,
-		modelCache:     cfg.ModelCache,
-		now:            defaultNow(cfg.Now),
-		maxBodyBytes:   defaultMaxBodyBytesValue(cfg.MaxBodyBytes),
-		readinessFn:    cfg.Readiness,
-		zoneTokens:     cfg.ZoneTokens,
-		gatewayToken:   cfg.GatewayToken,
-		loopback:       cfg.Loopback,
+		version:             cfg.Version,
+		defaultZone:         cfg.DefaultZone,
+		zones:               zones,
+		providers:           providers,
+		providerCounts:      counts,
+		aliases:             cfg.Aliases,
+		logs:                cfg.Logs,
+		modelCache:          cfg.ModelCache,
+		cooldowns:           cfg.Cooldowns,
+		now:                 defaultNow(cfg.Now),
+		maxBodyBytes:        defaultMaxBodyBytesValue(cfg.MaxBodyBytes),
+		ttftTimeout:         ttftTimeoutOrDefault(cfg.TTFTTimeout),
+		maxTransientRetries: maxTransientRetriesOrDefault(cfg.MaxTransientRetries),
+		readinessFn:         cfg.Readiness,
+		zoneTokens:          cfg.ZoneTokens,
+		gatewayToken:        cfg.GatewayToken,
+		loopback:            cfg.Loopback,
 	}, nil
 }
 
@@ -139,11 +148,32 @@ func (e *Engine) Handler() http.Handler {
 	return mux
 }
 
-type preparedRequest struct {
-	zone     llmdomain.Zone
+type preparedTarget struct {
 	provider llmdomain.Provider
 	target   Target
-	attempt  llmdomain.AttemptRequest
+	body     []byte
+}
+
+type preparedRequest struct {
+	zone      llmdomain.Zone
+	requestID string
+	path      string
+	header    http.Header
+	targets   []preparedTarget
+}
+
+func (p *preparedRequest) attemptRequest(spec preparedTarget, rec attemptRecord) llmdomain.AttemptRequest {
+	return llmdomain.AttemptRequest{
+		ProviderID:   spec.target.ProviderID,
+		Model:        spec.target.Model,
+		Zone:         p.zone,
+		Method:       http.MethodPost,
+		Path:         p.path,
+		Header:       p.header.Clone(),
+		Body:         spec.body,
+		RequestID:    p.requestID,
+		AttemptIndex: rec.index,
+	}
 }
 
 func (e *Engine) prepareRequest(w http.ResponseWriter, r *http.Request, path string) (*preparedRequest, *apiError) {
@@ -159,54 +189,50 @@ func (e *Engine) prepareRequest(w http.ResponseWriter, r *http.Request, path str
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	provider, target, apiErr := e.resolveTarget(zone, parsed.model)
+	targets, apiErr := e.resolveTargets(zone, parsed.model)
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	rewritten, err := rewriteModel(parsed.fields, target.Model)
-	if err != nil {
-		return nil, &apiError{
-			status:  http.StatusBadRequest,
-			kind:    errorTypeInvalidRequest,
-			message: "invalid request body",
-		}
+	preparedTargets, apiErr := buildPreparedTargets(parsed.fields, targets, e.providers)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	return &preparedRequest{
-		zone:     zone,
-		provider: provider,
-		target:   target,
-		attempt: llmdomain.AttemptRequest{
-			ProviderID: target.ProviderID,
-			Model:      target.Model,
-			Zone:       zone,
-			Method:     http.MethodPost,
-			Path:       path,
-			Header:     r.Header.Clone(),
-			Body:       rewritten,
-			RequestID:  requestID(r),
-		},
+		zone:      zone,
+		requestID: requestID(r),
+		path:      path,
+		header:    r.Header.Clone(),
+		targets:   preparedTargets,
 	}, nil
 }
 
+func buildPreparedTargets(fields map[string]json.RawMessage, targets []Target, providers map[string]llmdomain.Provider) ([]preparedTarget, *apiError) {
+	out := make([]preparedTarget, 0, len(targets))
+	for _, target := range targets {
+		rewritten, err := rewriteModel(fields, target.Model)
+		if err != nil {
+			return nil, &apiError{
+				status:  http.StatusBadRequest,
+				kind:    errorTypeInvalidRequest,
+				message: "invalid request body",
+			}
+		}
+		out = append(out, preparedTarget{
+			provider: providers[target.ProviderID],
+			target:   target,
+			body:     rewritten,
+		})
+	}
+	return out, nil
+}
+
 func (e *Engine) handleMessages(w http.ResponseWriter, r *http.Request) {
-	started := e.now()
 	req, apiErr := e.prepareRequest(w, r, pathMessages)
 	if apiErr != nil {
 		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)
 		return
 	}
-	resp, err := req.provider.Messages(r.Context(), req.attempt)
-	if err != nil || resp == nil {
-		e.handleTransportFailure(w, r, req, started)
-		return
-	}
-	body := responseBody(resp)
-	defer func() { _ = body.Close() }()
-	if resp.Failure != nil {
-		e.writeUpstreamFailure(w, r, req, resp, body, started)
-		return
-	}
-	e.writeUpstreamSuccess(w, r, req, resp, body, started)
+	e.executeAttempts(w, r, req)
 }
 
 func responseBody(resp *llmdomain.UpstreamResponse) io.ReadCloser {
@@ -216,18 +242,18 @@ func responseBody(resp *llmdomain.UpstreamResponse) io.ReadCloser {
 	return resp.Body
 }
 
-func (e *Engine) handleTransportFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, started time.Time) {
+func (e *Engine) handleTransportFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord) {
 	if r.Context().Err() != nil {
-		e.logUnreportedFailure(r.Context(), req, started, statusClientClosed, llmdomain.FailureClientCanceled)
+		e.logUnreportedFailure(r.Context(), req, rec, statusClientClosed, llmdomain.FailureClientCanceled)
 		return
 	}
-	e.logUnreportedFailure(r.Context(), req, started, http.StatusBadGateway, llmdomain.FailureTransient)
+	e.logUnreportedFailure(r.Context(), req, rec, http.StatusBadGateway, llmdomain.FailureTransient)
 	writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream request failed")
 }
 
-func (e *Engine) logUnreportedFailure(ctx context.Context, req *preparedRequest, started time.Time, status int, class llmdomain.FailureClass) {
-	durationMs := e.now().Sub(started).Milliseconds()
-	entry := e.newLogEntry(req, started, durationMs)
+func (e *Engine) logUnreportedFailure(ctx context.Context, req *preparedRequest, rec attemptRecord, status int, class llmdomain.FailureClass) {
+	durationMs := e.now().Sub(rec.started).Milliseconds()
+	entry := e.newLogEntry(req, rec, durationMs)
 	entry.StatusCode = status
 	entry.FailureClass = class
 	entry.InputUnreported = true
@@ -235,13 +261,13 @@ func (e *Engine) logUnreportedFailure(ctx context.Context, req *preparedRequest,
 	e.logAttempt(ctx, entry)
 }
 
-func (e *Engine) writeBoundedReadFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, err error, started time.Time) {
+func (e *Engine) writeBoundedReadFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, err error) {
 	if errors.Is(err, errUpstreamResponseTooLarge) {
-		e.logUnreportedFailure(r.Context(), req, started, http.StatusBadGateway, llmdomain.FailureTransient)
+		e.logUnreportedFailure(r.Context(), req, rec, http.StatusBadGateway, llmdomain.FailureTransient)
 		writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream response too large")
 		return
 	}
-	e.handleTransportFailure(w, r, req, started)
+	e.handleTransportFailure(w, r, req, rec)
 }
 
 func readBoundedBody(body io.Reader, limit int64) ([]byte, error) {
@@ -255,14 +281,15 @@ func readBoundedBody(body io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func (e *Engine) newLogEntry(req *preparedRequest, started time.Time, durationMs int64) llmdomain.RequestLog {
+func (e *Engine) newLogEntry(req *preparedRequest, rec attemptRecord, durationMs int64) llmdomain.RequestLog {
 	return llmdomain.RequestLog{
-		RequestID:    req.attempt.RequestID,
-		AttemptIndex: req.attempt.AttemptIndex,
-		Timestamp:    started,
+		RequestID:    req.requestID,
+		AttemptIndex: rec.index,
+		FallbackFrom: rec.fallbackFrom,
+		Timestamp:    rec.started,
 		Zone:         req.zone,
-		Provider:     req.target.ProviderID,
-		Model:        req.target.Model,
+		Provider:     rec.providerID,
+		Model:        rec.model,
 		DurationMs:   durationMs,
 		TTFTMs:       durationMs,
 	}
@@ -274,10 +301,10 @@ func (e *Engine) logAttempt(ctx context.Context, entry llmdomain.RequestLog) {
 	}
 }
 
-func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, resp *llmdomain.UpstreamResponse, body io.ReadCloser, started time.Time) {
+func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, resp *llmdomain.UpstreamResponse, body io.ReadCloser) {
 	responseBodyBytes, err := readBoundedBody(body, e.maxBodyBytes)
 	if err != nil {
-		e.writeBoundedReadFailure(w, r, req, err, started)
+		e.writeBoundedReadFailure(w, r, req, rec, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -292,12 +319,12 @@ func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, re
 	} else {
 		_, _ = w.Write(anthropicErrorJSON(failureErrorType(resp.Failure.Class), "upstream error"))
 	}
-	e.logUpstreamFailure(r.Context(), req, resp, started)
+	e.logUpstreamFailure(r.Context(), req, rec, resp)
 }
 
-func (e *Engine) logUpstreamFailure(ctx context.Context, req *preparedRequest, resp *llmdomain.UpstreamResponse, started time.Time) {
-	durationMs := e.now().Sub(started).Milliseconds()
-	entry := e.newLogEntry(req, started, durationMs)
+func (e *Engine) logUpstreamFailure(ctx context.Context, req *preparedRequest, rec attemptRecord, resp *llmdomain.UpstreamResponse) {
+	durationMs := e.now().Sub(rec.started).Milliseconds()
+	entry := e.newLogEntry(req, rec, durationMs)
 	entry.StatusCode = resp.StatusCode
 	entry.FailureClass = resp.Failure.Class
 	entry.UpstreamRequestID = upstreamRequestID(resp.Header)
@@ -318,7 +345,7 @@ func upstreamRequestID(header http.Header) string {
 	return header.Get("Request-Id")
 }
 
-func (e *Engine) writeUpstreamSuccess(w http.ResponseWriter, r *http.Request, req *preparedRequest, resp *llmdomain.UpstreamResponse, body io.ReadCloser, started time.Time) {
+func (e *Engine) writeUpstreamSuccess(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, resp *llmdomain.UpstreamResponse, body io.ReadCloser) {
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json"
@@ -327,33 +354,33 @@ func (e *Engine) writeUpstreamSuccess(w http.ResponseWriter, r *http.Request, re
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Content-Type", contentType)
 	if isEventStream(contentType) {
-		e.streamResponse(w, r, req, body, started)
+		e.streamResponse(w, r, req, rec, body)
 		return
 	}
-	e.writeBufferedResponse(w, r, req, body, started)
+	e.writeBufferedResponse(w, r, req, rec, body)
 }
 
-func (e *Engine) streamResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, body io.ReadCloser, started time.Time) {
+func (e *Engine) streamResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, body io.ReadCloser) {
 	w.WriteHeader(http.StatusOK)
-	result, _ := streamSSE(w, body, started, e.now)
-	durationMs := e.now().Sub(started).Milliseconds()
-	entry := e.newLogEntry(req, started, durationMs)
+	result, _ := streamSSE(w, body, rec.started, e.now)
+	durationMs := e.now().Sub(rec.started).Milliseconds()
+	entry := e.newLogEntry(req, rec, durationMs)
 	entry.StatusCode = http.StatusOK
 	entry.TTFTMs = result.ttftMs
 	result.usage.applyTo(&entry)
 	e.logAttempt(r.Context(), entry)
 }
 
-func (e *Engine) writeBufferedResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, body io.ReadCloser, started time.Time) {
+func (e *Engine) writeBufferedResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, body io.ReadCloser) {
 	responseBodyBytes, err := readBoundedBody(body, e.maxBodyBytes)
 	if err != nil {
-		e.writeBoundedReadFailure(w, r, req, err, started)
+		e.writeBoundedReadFailure(w, r, req, rec, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(responseBodyBytes)
-	durationMs := e.now().Sub(started).Milliseconds()
-	entry := e.newLogEntry(req, started, durationMs)
+	durationMs := e.now().Sub(rec.started).Milliseconds()
+	entry := e.newLogEntry(req, rec, durationMs)
 	entry.StatusCode = http.StatusOK
 	usage := parseUsageJSON(responseBodyBytes)
 	usage.applyTo(&entry)
@@ -366,12 +393,13 @@ func (e *Engine) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)
 		return
 	}
-	handler, ok := req.provider.(llmdomain.CountTokensHandler)
+	primary := req.targets[0]
+	handler, ok := primary.provider.(llmdomain.CountTokensHandler)
 	if !ok {
 		writeAnthropicError(w, http.StatusNotImplemented, errorTypeAPI, "count_tokens not supported")
 		return
 	}
-	body, err := handler.CountTokens(r.Context(), req.attempt.Body)
+	body, err := handler.CountTokens(r.Context(), primary.body)
 	if err != nil {
 		writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream request failed")
 		return

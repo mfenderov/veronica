@@ -93,47 +93,63 @@ func requestID(r *http.Request) string {
 	return "req_" + hex.EncodeToString(nonce[:])
 }
 
-func (e *Engine) lookupAlias(zone llmdomain.Zone, model string) (Target, bool) {
+func (e *Engine) lookupAlias(zone llmdomain.Zone, model string) (Alias, bool) {
 	zoneAliases, ok := e.aliases[zone]
 	if !ok {
-		return Target{}, false
+		return Alias{}, false
 	}
 	alias, ok := zoneAliases[model]
 	if !ok {
-		return Target{}, false
+		return Alias{}, false
 	}
-	return alias.Target, true
+	return alias, true
 }
 
-func (e *Engine) resolveTarget(zone llmdomain.Zone, model string) (llmdomain.Provider, Target, *apiError) {
-	target, ok := e.lookupAlias(zone, model)
-	if !ok {
-		providerID, modelID, err := llmdomain.ParseTarget(model)
-		if err != nil {
-			return nil, Target{}, &apiError{
-				status:  http.StatusBadRequest,
-				kind:    errorTypeInvalidRequest,
-				message: "invalid model target",
-			}
-		}
-		target = Target{ProviderID: providerID, Model: modelID}
+func (e *Engine) resolveTargets(zone llmdomain.Zone, model string) ([]Target, *apiError) {
+	targets, apiErr := e.chainTargets(zone, model)
+	if apiErr != nil {
+		return nil, apiErr
 	}
+	for _, target := range targets {
+		if apiErr := e.validateTarget(zone, target); apiErr != nil {
+			return nil, apiErr
+		}
+	}
+	return targets, nil
+}
+
+func (e *Engine) chainTargets(zone llmdomain.Zone, model string) ([]Target, *apiError) {
+	if alias, ok := e.lookupAlias(zone, model); ok {
+		return append([]Target{alias.Target}, alias.Fallbacks...), nil
+	}
+	providerID, modelID, err := llmdomain.ParseTarget(model)
+	if err != nil {
+		return nil, &apiError{
+			status:  http.StatusBadRequest,
+			kind:    errorTypeInvalidRequest,
+			message: "invalid model target",
+		}
+	}
+	return []Target{{ProviderID: providerID, Model: modelID}}, nil
+}
+
+func (e *Engine) validateTarget(zone llmdomain.Zone, target Target) *apiError {
 	provider, ok := e.providers[target.ProviderID]
 	if !ok {
-		return nil, Target{}, &apiError{
+		return &apiError{
 			status:  http.StatusNotFound,
 			kind:    errorTypeNotFound,
 			message: "unknown provider",
 		}
 	}
 	if provider.Zone() != zone {
-		return nil, Target{}, &apiError{
+		return &apiError{
 			status:  http.StatusForbidden,
 			kind:    errorTypePermission,
 			message: "provider is not in this zone",
 		}
 	}
-	return provider, target, nil
+	return nil
 }
 
 func buildZoneSet(zones []llmdomain.Zone) (map[llmdomain.Zone]struct{}, error) {

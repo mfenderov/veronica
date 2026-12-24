@@ -33,11 +33,22 @@ data: {"type":"message_delta","usage":{"output_tokens":7}}
 `
 
 type fakeUpstream struct {
-	mu          sync.Mutex
-	auth        string
-	model       string
-	messagesHit atomic.Int64
-	modelsHit   atomic.Int64
+	mu            sync.Mutex
+	auth          string
+	model         string
+	failureStatus int
+	retryAfter    string
+	failureBody   string
+	messagesHit   atomic.Int64
+	modelsHit     atomic.Int64
+}
+
+func (f *fakeUpstream) setFailure(status int, retryAfter, body string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failureStatus = status
+	f.retryAfter = retryAfter
+	f.failureBody = body
 }
 
 func newFakeUpstream(t *testing.T) (*fakeUpstream, *httptest.Server) {
@@ -66,6 +77,20 @@ func (f *fakeUpstream) handleMessages(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	if r.Header.Get("Authorization") != "Bearer "+testProviderSecret {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	f.mu.Lock()
+	status := f.failureStatus
+	retryAfter := f.retryAfter
+	failureBody := f.failureBody
+	f.mu.Unlock()
+	if status != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, failureBody)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -374,6 +399,123 @@ func TestServeRuntimeMissingCredentialFailsClosed(t *testing.T) {
 	}
 	if row.StatusCode != http.StatusUnauthorized || row.FailureClass != llmdomain.FailureAuthInvalid {
 		t.Fatalf("log status/class = %d/%s, want 401/%s", row.StatusCode, row.FailureClass, llmdomain.FailureAuthInvalid)
+	}
+}
+
+func TestServeRuntimeAliasFallbackAndCooldownPersists(t *testing.T) {
+	t.Parallel()
+	primary, primarySrv := newFakeUpstream(t)
+	secondary, secondarySrv := newFakeUpstream(t)
+	primary.setFailure(http.StatusTooManyRequests, "60", `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, fmt.Sprintf(`server:
+  addr: "127.0.0.1:0"
+zones:
+  work: {}
+providers:
+  primary:
+    dialect: anthropiccompat
+    zone: work
+    base_url: %s
+    credential:
+      secret: api_key
+  secondary:
+    dialect: anthropiccompat
+    zone: work
+    base_url: %s
+    credential:
+      secret: api_key
+aliases:
+  work:
+    smart:
+      target: primary/Smart
+      fallbacks:
+        - secondary/Smart
+`, primarySrv.URL, secondarySrv.URL))
+	seedRuntimeState(t, opts, map[string]string{
+		"primary":   testProviderSecret,
+		"secondary": testProviderSecret,
+	}, nil)
+
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	first := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"smart","stream":true,"messages":[]}`, nil)
+	assertHTTPStatus(t, first, http.StatusOK)
+	if !strings.Contains(first.body, "message_start") {
+		t.Fatalf("first response body missing message_start: %q", first.body)
+	}
+	assertHitCount(t, primary, 1)
+	assertHitCount(t, secondary, 1)
+
+	second := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"smart","stream":true,"messages":[]}`, nil)
+	assertHTTPStatus(t, second, http.StatusOK)
+	if !strings.Contains(second.body, "message_start") {
+		t.Fatalf("second response body missing message_start: %q", second.body)
+	}
+	assertHitCount(t, primary, 1)
+	assertHitCount(t, secondary, 2)
+
+	ts.Close()
+	if err := rt.Close(); err != nil {
+		t.Fatalf("close runtime before store read: %v", err)
+	}
+	readStore, err := openStore(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = readStore.Close() }()
+
+	cooldowns, err := readStore.ListCooldowns(t.Context(), time.Now())
+	if err != nil {
+		t.Fatalf("ListCooldowns: %v", err)
+	}
+	if len(cooldowns) != 1 {
+		t.Fatalf("cooldowns = %+v, want 1 row", cooldowns)
+	}
+	cd := cooldowns[0]
+	if cd.Zone != "work" || cd.Provider != "primary" || cd.TokenDigest != "" || cd.ModelID != "" ||
+		cd.Kind != llmdomain.CooldownKindRateLimit || cd.Reason != string(llmdomain.FailureRateLimit) {
+		t.Fatalf("cooldown row = %+v, want work/primary/provider-wide/rate_limit", cd)
+	}
+	if !cd.Until.After(time.Now()) {
+		t.Fatalf("cooldown Until = %v, want in the future", cd.Until)
+	}
+
+	logs, err := readStore.RecentRequestLogs(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("RecentRequestLogs: %v", err)
+	}
+	if len(logs) != 3 {
+		t.Fatalf("recent logs = %d, want 3: %+v", len(logs), logs)
+	}
+	primaryFailure := logs[2]
+	if primaryFailure.Provider != "primary" || primaryFailure.Model != "Smart" ||
+		primaryFailure.AttemptIndex != 0 || primaryFailure.FallbackFrom != "" ||
+		primaryFailure.StatusCode != http.StatusTooManyRequests ||
+		primaryFailure.FailureClass != llmdomain.FailureRateLimit {
+		t.Fatalf("primary failure log = %+v, want attempt 0 rate_limit", primaryFailure)
+	}
+	fallback := logs[1]
+	if fallback.Provider != "secondary" || fallback.Model != "Smart" ||
+		fallback.AttemptIndex != 1 || fallback.FallbackFrom != "primary/Smart" ||
+		fallback.StatusCode != http.StatusOK || fallback.FailureClass != "" {
+		t.Fatalf("fallback log = %+v, want attempt 1 fallback from primary/Smart", fallback)
+	}
+	skippedPrimary := logs[0]
+	if skippedPrimary.Provider != "secondary" || skippedPrimary.AttemptIndex != 0 ||
+		skippedPrimary.FallbackFrom != "" || skippedPrimary.StatusCode != http.StatusOK {
+		t.Fatalf("second request log = %+v, want secondary attempt 0 success", skippedPrimary)
 	}
 }
 

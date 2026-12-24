@@ -854,7 +854,7 @@ func TestMessagesFailureBodyMappings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHarness(t, nil)
+			h := newHarness(t, func(cfg *Config) { cfg.MaxTransientRetries = -1 })
 			h.provider.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
 				return &llmdomain.UpstreamResponse{
 					StatusCode: tc.status,
@@ -931,7 +931,7 @@ func TestMessagesProviderTransportError(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHarness(t, nil)
+			h := newHarness(t, func(cfg *Config) { cfg.MaxTransientRetries = -1 })
 			h.provider.respond = tc.respond
 			recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"hf/Smart"}`)
 			assertAnthropicError(t, recorder, http.StatusBadGateway, "api_error", "upstream request failed")
