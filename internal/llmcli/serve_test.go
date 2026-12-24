@@ -1,6 +1,7 @@
 package llmcli
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -144,6 +145,16 @@ func writeLLMConfig(t *testing.T, dir, content string) {
 func runtimeTestOpts(t *testing.T, dir string) globalOptions {
 	t.Helper()
 	return globalOptions{configDir: dir, keyFile: writeTestKeyFile(t, dir)}
+}
+
+func commitRuntimeToken(t *testing.T, rt *serveRuntime) {
+	t.Helper()
+	if rt.CommitToken == nil {
+		t.Fatal("serve runtime CommitToken = nil, want token installer")
+	}
+	if err := rt.CommitToken(); err != nil {
+		t.Fatalf("CommitToken: %v", err)
+	}
 }
 
 type httpResult struct {
@@ -1173,6 +1184,130 @@ func TestRunServeReturnsListenError(t *testing.T) {
 	}
 }
 
+func TestFailedListenDoesNotOverwriteControlToken(t *testing.T) {
+	t.Setenv(osutil.GatewayTokenEnv, "")
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = occupied.Close() })
+	writeLLMConfig(t, dir, minimalLLMConfig(occupied.Addr().String(), "https://example.com"))
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldToken = "ct_running_server_token"
+	writeTestFile(t, controlTokenPath(paths), oldToken+"\n", 0o600)
+
+	err = runServe(t.Context(), opts, "test", "")
+	if err == nil {
+		t.Fatal("runServe on occupied address succeeded")
+	}
+	if !strings.Contains(err.Error(), "listen") {
+		t.Fatalf("error = %v, want listen error", err)
+	}
+	data, readErr := os.ReadFile(controlTokenPath(paths))
+	if readErr != nil {
+		t.Fatalf("read control token: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(data)); got != oldToken {
+		t.Fatalf("control token = %q, want preserved %q", got, oldToken)
+	}
+}
+
+func TestServeShutdownWithActiveControlSSEClient(t *testing.T) {
+	t.Setenv(osutil.GatewayTokenEnv, "")
+	_, upstreamSrv := newFakeUpstream(t)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, minimalLLMConfig("127.0.0.1:0", upstreamSrv.URL))
+	seedProviderSecret(t, opts, "hf", "api_key", testProviderSecret)
+
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+	commitRuntimeToken(t, rt)
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenData, err := os.ReadFile(controlTokenPath(paths))
+	if err != nil {
+		t.Fatalf("read control token: %v", err)
+	}
+	token := strings.TrimSpace(string(tokenData))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, cancelServe := context.WithCancel(t.Context())
+	defer cancelServe()
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- serveListener(serveCtx, ln, rt.Handler, rt.Shutdown)
+	}()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		"http://"+ln.Addr().String()+"/control/v1/events", http.NoBody)
+	if err != nil {
+		t.Fatalf("new SSE request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("open SSE stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+
+	lines := make(chan string, 8)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+	}()
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case line := <-lines:
+		if line != ": connected" {
+			t.Fatalf("first SSE line = %q, want : connected", line)
+		}
+	case <-timer.C:
+		t.Fatal("timed out waiting for SSE connected frame")
+	}
+
+	cancelServe()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serveListener error = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveListener did not shut down promptly with active SSE client")
+	}
+	select {
+	case <-scanDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE response did not close after shutdown")
+	}
+}
+
 func TestServeListenerShutsDownOnCancel(t *testing.T) {
 	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1182,7 +1317,7 @@ func TestServeListenerShutsDownOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveListener(ctx, ln, http.NotFoundHandler()) }()
+	go func() { errCh <- serveListener(ctx, ln, http.NotFoundHandler(), nil) }()
 	select {
 	case err := <-errCh:
 		if err != nil {
@@ -1249,7 +1384,7 @@ func TestServeListenerReturnsServeError(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := serveListener(t.Context(), ln, http.NotFoundHandler()); err == nil {
+	if err := serveListener(t.Context(), ln, http.NotFoundHandler(), nil); err == nil {
 		t.Fatal("serveListener on closed listener = nil, want error")
 	}
 }
@@ -1278,6 +1413,14 @@ providers:
 	if err != nil {
 		t.Fatalf("buildServeRuntime: %v", err)
 	}
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(controlTokenPath(paths)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("control token file exists before CommitToken: %v", err)
+	}
+	commitRuntimeToken(t, rt)
 	ts := httptest.NewServer(rt.Handler)
 	t.Cleanup(func() {
 		ts.Close()
@@ -1286,10 +1429,6 @@ providers:
 		}
 	})
 
-	paths, err := PathsForDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	info, err := os.Stat(controlTokenPath(paths))
 	if err != nil {
 		t.Fatalf("stat control token: %v", err)
@@ -1404,6 +1543,9 @@ func TestServeRuntimeNonLoopbackControlUsesGatewayToken(t *testing.T) {
 	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
 	if err != nil {
 		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	if rt.CommitToken != nil {
+		t.Fatal("CommitToken != nil on non-loopback runtime, want nil")
 	}
 	ts := httptest.NewServer(rt.Handler)
 	t.Cleanup(func() {

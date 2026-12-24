@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/mfenderov/veronica/internal/llmconfig"
 	"github.com/mfenderov/veronica/internal/osutil"
@@ -28,21 +29,29 @@ func controlTokenPath(paths Paths) string {
 	return filepath.Join(paths.ConfigDir, controlTokenFilename)
 }
 
-func ensureControlToken(paths Paths, loopback bool, gatewayToken string) (string, error) {
+// prepareControlToken resolves the control API token in memory. For loopback
+// binds without a gateway token it also returns an idempotent commit function
+// that installs the token file atomically.
+func prepareControlToken(paths Paths, loopback bool, gatewayToken string) (string, func() error, error) {
 	if gatewayToken != "" {
-		return gatewayToken, nil
+		return gatewayToken, nil, nil
 	}
 	if !loopback {
-		return "", errors.New("control API requires gateway token on non-loopback bind")
+		return "", nil, errors.New("control API requires gateway token on non-loopback bind")
 	}
 	token, err := generateControlToken()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if err := writeControlToken(paths, token); err != nil {
-		return "", err
+	var once sync.Once
+	var commitErr error
+	commit := func() error {
+		once.Do(func() {
+			commitErr = writeControlToken(paths, token)
+		})
+		return commitErr
 	}
-	return token, nil
+	return token, commit, nil
 }
 
 func generateControlToken() (string, error) {

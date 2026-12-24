@@ -51,6 +51,7 @@ type Config struct {
 	Token     string        // required control bearer token
 	Heartbeat time.Duration // default 15s for /events comments
 	Now       func() time.Time
+	Context   context.Context //nolint:containedctx // Optional shutdown context for long-lived SSE handlers.
 }
 
 type handler struct {
@@ -61,6 +62,7 @@ type handler struct {
 	token     string
 	heartbeat time.Duration
 	now       func() time.Time
+	ctx       context.Context //nolint:containedctx // Per-request SSE streams derive from this shutdown context.
 	mux       *http.ServeMux
 }
 
@@ -92,6 +94,7 @@ func New(cfg Config) (http.Handler, error) {
 		token:     cfg.Token,
 		heartbeat: cfg.Heartbeat,
 		now:       cfg.Now,
+		ctx:       cfg.Context,
 		mux:       http.NewServeMux(),
 	}
 	h.routes()
@@ -281,7 +284,9 @@ func (h *handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, errInternalError)
 		return
 	}
-	events, err := h.events.SubscribeEvents(r.Context())
+	streamCtx, cancelStream := h.streamContext(r.Context())
+	defer cancelStream()
+	events, err := h.events.SubscribeEvents(streamCtx)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, errEventStreamUnavailable)
 		return
@@ -294,7 +299,19 @@ func (h *handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	flusher.Flush()
-	h.streamEvents(r.Context(), w, flusher, events)
+	h.streamEvents(streamCtx, w, flusher, events)
+}
+
+func (h *handler) streamContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if h.ctx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(h.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (h *handler) streamEvents(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, events <-chan llmdomain.RequestEvent) {

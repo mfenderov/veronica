@@ -129,7 +129,8 @@ func (e *Engine) ListProviders(ctx context.Context) ([]llmdomain.ProviderSummary
 	return summaries, nil
 }
 
-// ListModels returns discovered enabled models sorted by provider and model ID.
+// ListModels returns discovered models for enabled providers sorted by
+// provider and model ID, with each model's effective runtime toggle state.
 func (e *Engine) ListModels(ctx context.Context) ([]llmdomain.ModelSummary, error) {
 	summaries := make([]llmdomain.ModelSummary, 0)
 	for _, providerID := range e.sortedProviderIDs() {
@@ -146,19 +147,19 @@ func (e *Engine) ListModels(ctx context.Context) ([]llmdomain.ModelSummary, erro
 }
 
 func (e *Engine) modelSummaries(ctx context.Context, providerID string, entries []llmdomain.ModelCacheEntry) []llmdomain.ModelSummary {
-	enabled := e.enabledModelEntries(ctx, providerID, entries)
-	slices.SortFunc(enabled, func(a, b llmdomain.ModelCacheEntry) int {
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b llmdomain.ModelCacheEntry) int {
 		return strings.Compare(a.ModelID, b.ModelID)
 	})
 	providerZone := e.providers[providerID].Zone()
-	summaries := make([]llmdomain.ModelSummary, 0, len(enabled))
-	for _, entry := range enabled {
+	summaries := make([]llmdomain.ModelSummary, 0, len(sorted))
+	for _, entry := range sorted {
 		summaries = append(summaries, llmdomain.ModelSummary{
 			Provider:    providerID,
 			ModelID:     entry.ModelID,
 			DisplayName: displayNameOrDefault(entry.DisplayName, entry.ModelID),
 			Zone:        providerZone,
-			Enabled:     true,
+			Enabled:     e.effectiveEnabled(ctx, llmdomain.RuntimeScopeModel, modelScopeID(providerID, entry.ModelID)),
 		})
 	}
 	return summaries

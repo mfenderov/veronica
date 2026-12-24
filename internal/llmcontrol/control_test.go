@@ -1351,6 +1351,94 @@ func TestEventsSSEStreamsContentFreeEvents(t *testing.T) {
 	})
 }
 
+func TestEventsStopsOnConfigContextCancel(t *testing.T) {
+	t.Parallel()
+
+	configCtx, cancelConfig := context.WithCancel(t.Context())
+	defer cancelConfig()
+	events := &fakeEventStream{ch: make(chan llmdomain.RequestEvent)}
+	inner, err := New(Config{
+		Read:    &fakeRead{},
+		Control: &fakeControl{},
+		Auth:    &fakeAuth{},
+		Events:  events,
+		Token:   testToken,
+		Context: configCtx,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	handlerDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(w, r)
+		close(handlerDone)
+	}))
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/control/v1/events", http.NoBody)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext() error = %v", err)
+	}
+	req.Header.Set("Authorization", bearerHeader)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do() error = %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	lines := make(chan string, 8)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		defer close(lines)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+	}()
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case line, ok := <-lines:
+		if !ok || line != ": connected" {
+			t.Fatalf("first SSE line = %q (ok=%v), want : connected", line, ok)
+		}
+	case <-timer.C:
+		t.Fatal("timed out waiting for SSE connected frame")
+	}
+	subCtx := events.subscribedContext()
+	if subCtx == nil {
+		t.Fatal("SubscribeEvents was not called")
+	}
+
+	cancelConfig()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("event handler did not return after Config.Context cancel")
+	}
+	select {
+	case <-subCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscription context was not canceled after Config.Context cancel")
+	}
+	select {
+	case <-scanDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE response did not close after Config.Context cancel")
+	}
+	for line := range lines {
+		if strings.Contains(line, "error") {
+			t.Fatalf("SSE stream wrote error frame after cancel: %q", line)
+		}
+	}
+}
+
 func TestMethodNotAllowedAndUnknownPath(t *testing.T) {
 	t.Parallel()
 

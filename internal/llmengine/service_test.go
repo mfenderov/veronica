@@ -178,10 +178,10 @@ func TestListProvidersEffectiveEnabled(t *testing.T) {
 	})
 }
 
-func TestListModelsFiltersDisabledAndPropagatesErrors(t *testing.T) {
+func TestListModelsReportsToggleStateAndPropagatesErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("filters disabled providers and models and sorts", func(t *testing.T) {
+	t.Run("skips disabled providers, reports model state and sorts", func(t *testing.T) {
 		t.Parallel()
 		alpha := newFakeProvider()
 		alpha.id = "alpha"
@@ -214,6 +214,7 @@ func TestListModelsFiltersDisabledAndPropagatesErrors(t *testing.T) {
 		}
 		want := []llmdomain.ModelSummary{
 			{Provider: "alpha", ModelID: "A", DisplayName: "A", Zone: "work", Enabled: true},
+			{Provider: "alpha", ModelID: "M", DisplayName: "Model M", Zone: "work", Enabled: false},
 			{Provider: "alpha", ModelID: "Z", DisplayName: "Zed", Zone: "work", Enabled: true},
 			{Provider: "gamma", ModelID: "Cached", DisplayName: "Cached G", Zone: "work", Enabled: true},
 		}

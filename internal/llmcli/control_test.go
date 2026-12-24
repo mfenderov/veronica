@@ -1,6 +1,7 @@
 package llmcli
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -14,22 +15,31 @@ import (
 	"github.com/mfenderov/veronica/internal/osutil"
 )
 
-func TestEnsureControlToken(t *testing.T) {
+func TestPrepareControlToken(t *testing.T) {
 	t.Parallel()
 
-	t.Run("loopback generates token file", func(t *testing.T) {
+	t.Run("loopback generates token and commits file atomically", func(t *testing.T) {
 		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "config")
 		paths, err := PathsForDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, err := ensureControlToken(paths, true, "")
+		token, commit, err := prepareControlToken(paths, true, "")
 		if err != nil {
-			t.Fatalf("ensureControlToken: %v", err)
+			t.Fatalf("prepareControlToken: %v", err)
 		}
 		if !strings.HasPrefix(token, "ct_") || len(token) != len("ct_")+64 {
 			t.Fatalf("token = %q, want ct_ prefix and 64 hex chars", token)
+		}
+		if commit == nil {
+			t.Fatal("commit = nil, want token file installer")
+		}
+		if _, err := os.Stat(controlTokenPath(paths)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("control token file created before commit: %v", err)
+		}
+		if err := commit(); err != nil {
+			t.Fatalf("commit: %v", err)
 		}
 		path := controlTokenPath(paths)
 		info, err := os.Stat(path)
@@ -53,13 +63,26 @@ func TestEnsureControlToken(t *testing.T) {
 		if strings.TrimSpace(string(data)) != token {
 			t.Fatalf("control token file = %q, want %q", data, token)
 		}
-
-		second, err := ensureControlToken(paths, true, "")
+		if err := commit(); err != nil {
+			t.Fatalf("second commit: %v", err)
+		}
+		again, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("second ensureControlToken: %v", err)
+			t.Fatalf("read control token after second commit: %v", err)
+		}
+		if !bytes.Equal(again, data) {
+			t.Fatalf("second commit changed control token file = %q, want %q", again, data)
+		}
+
+		second, secondCommit, err := prepareControlToken(paths, true, "")
+		if err != nil {
+			t.Fatalf("second prepareControlToken: %v", err)
 		}
 		if second == token {
-			t.Fatal("second ensureControlToken returned same token, want fresh token")
+			t.Fatal("second prepareControlToken returned same token, want fresh token")
+		}
+		if err := secondCommit(); err != nil {
+			t.Fatalf("commit second token: %v", err)
 		}
 		secondData, err := os.ReadFile(path)
 		if err != nil {
@@ -76,12 +99,15 @@ func TestEnsureControlToken(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, err := ensureControlToken(paths, true, "gateway-token")
+		token, commit, err := prepareControlToken(paths, true, "gateway-token")
 		if err != nil {
-			t.Fatalf("ensureControlToken: %v", err)
+			t.Fatalf("prepareControlToken: %v", err)
 		}
 		if token != "gateway-token" {
 			t.Fatalf("token = %q, want gateway-token", token)
+		}
+		if commit != nil {
+			t.Fatal("commit != nil with gateway token, want nil")
 		}
 		if _, err := os.Stat(controlTokenPath(paths)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("control token file exists with gateway token: %v", err)
@@ -94,23 +120,29 @@ func TestEnsureControlToken(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, err := ensureControlToken(paths, false, "")
+		token, commit, err := prepareControlToken(paths, false, "")
 		if err == nil {
-			t.Fatalf("ensureControlToken non-loopback without gateway token = %q, want error", token)
+			t.Fatalf("prepareControlToken non-loopback without gateway token = %q, want error", token)
+		}
+		if commit != nil {
+			t.Fatal("commit != nil on non-loopback without gateway token")
 		}
 		if _, statErr := os.Stat(controlTokenPath(paths)); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("control token file created on non-loopback: %v", statErr)
 		}
-		token, err = ensureControlToken(paths, false, "gw-token")
+		token, commit, err = prepareControlToken(paths, false, "gw-token")
 		if err != nil {
-			t.Fatalf("ensureControlToken non-loopback with gateway token: %v", err)
+			t.Fatalf("prepareControlToken non-loopback with gateway token: %v", err)
 		}
 		if token != "gw-token" {
 			t.Fatalf("token = %q, want gw-token", token)
 		}
+		if commit != nil {
+			t.Fatal("commit != nil with gateway token on non-loopback")
+		}
 	})
 
-	t.Run("unwritable config dir errors", func(t *testing.T) {
+	t.Run("unwritable config dir errors on commit", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		blocker := filepath.Join(dir, "not-a-dir")
@@ -121,8 +153,12 @@ func TestEnsureControlToken(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureControlToken(paths, true, ""); err == nil {
-			t.Fatal("ensureControlToken with regular file config dir succeeded")
+		_, commit, err := prepareControlToken(paths, true, "")
+		if err != nil {
+			t.Fatalf("prepareControlToken: %v", err)
+		}
+		if err := commit(); err == nil {
+			t.Fatal("commit with regular file config dir succeeded")
 		}
 	})
 
@@ -136,8 +172,12 @@ func TestEnsureControlToken(t *testing.T) {
 		if err := os.Mkdir(controlTokenPath(paths), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureControlToken(paths, true, ""); err == nil {
-			t.Fatal("ensureControlToken with directory at control token path succeeded")
+		_, commit, err := prepareControlToken(paths, true, "")
+		if err != nil {
+			t.Fatalf("prepareControlToken: %v", err)
+		}
+		if err := commit(); err == nil {
+			t.Fatal("commit with directory at control token path succeeded")
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {

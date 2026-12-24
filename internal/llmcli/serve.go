@@ -44,9 +44,11 @@ const (
 )
 
 type serveRuntime struct {
-	Handler http.Handler
-	Close   func() error
-	Addr    string
+	Handler     http.Handler
+	Close       func() error
+	CommitToken func() error
+	Shutdown    func()
+	Addr        string
 }
 
 func newServeCmd(opts *globalOptions, version string) *cobra.Command {
@@ -75,7 +77,13 @@ func runServe(ctx context.Context, opts globalOptions, version, configPath strin
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", rt.Addr, err)
 	}
-	return serveListener(ctx, ln, rt.Handler)
+	if rt.CommitToken != nil {
+		if err := rt.CommitToken(); err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("install control token: %w", err)
+		}
+	}
+	return serveListener(ctx, ln, rt.Handler, rt.Shutdown)
 }
 
 func closeServeRuntime(rt *serveRuntime) {
@@ -84,11 +92,14 @@ func closeServeRuntime(rt *serveRuntime) {
 	}
 }
 
-func serveListener(ctx context.Context, ln net.Listener, handler http.Handler) error {
+func serveListener(ctx context.Context, ln net.Listener, handler http.Handler, onShutdown func()) error {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       serverIdleTimeout,
+	}
+	if onShutdown != nil {
+		srv.RegisterOnShutdown(onShutdown)
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
@@ -163,7 +174,7 @@ func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
 
 func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, gatewayToken string, paths Paths, configPath string) (*serveRuntime, error) {
 	pruneRequestLogs(ctx, store)
-	controlToken, err := ensureControlToken(paths, loopback, gatewayToken)
+	controlToken, commitToken, err := prepareControlToken(paths, loopback, gatewayToken)
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +191,7 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 		return nil, fmt.Errorf("build engine: %w", err)
 	}
 	authFlow := newCopilotAuthFlow(cfg, store)
+	controlCtx, cancelControl := context.WithCancel(ctx)
 	controlHandler, err := llmcontrol.New(llmcontrol.Config{
 		Read:    engine,
 		Control: engine,
@@ -187,18 +199,27 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 		Events:  engine,
 		Token:   controlToken,
 		Now:     time.Now,
+		Context: controlCtx,
 	})
 	if err != nil {
+		cancelControl()
 		return nil, fmt.Errorf("build control handler: %w", err)
 	}
 	stopPrune := startPruneLoop(ctx, store)
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(cancelControl)
+	}
 	return &serveRuntime{
 		Handler: wrapServeHandler(mountControl(engine.Handler(), controlHandler), loopback),
 		Close: func() error {
+			shutdown()
 			stopPrune()
 			return store.Close()
 		},
-		Addr: cfg.Server.Addr,
+		CommitToken: commitToken,
+		Shutdown:    shutdown,
+		Addr:        cfg.Server.Addr,
 	}, nil
 }
 
