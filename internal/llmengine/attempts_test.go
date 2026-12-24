@@ -895,6 +895,79 @@ func TestAllTargetsCooledReturnsMappedError(t *testing.T) {
 	})
 }
 
+func TestRateLimitWithCooledFallbackReturnsMappedError(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	store := newFakeCooldownStore()
+	err := store.UpsertCooldown(t.Context(), llmdomain.Cooldown{
+		Zone: "work", Provider: "b", TokenDigest: "", ModelID: "",
+		Kind: llmdomain.CooldownKindRateLimit, Reason: "rate_limit",
+		Until: base.Add(time.Hour), UpdatedAt: base,
+	})
+	if err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+	a := newAttemptProvider("a")
+	b := newAttemptProvider("b")
+	a.respond = respondFailure(http.StatusTooManyRequests, llmdomain.FailureRateLimit, 5*time.Second, `{"type":"error"}`)
+	b.respond = respondOK()
+	h := newAttemptsHarness(t, []llmdomain.Provider{a, b}, func(cfg *Config) {
+		cfg.Cooldowns = store
+		cfg.Aliases = workAlias(Target{ProviderID: "a", Model: "m"}, Target{ProviderID: "b", Model: "m"})
+	})
+
+	recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"smart"}`)
+	assertAnthropicError(t, recorder, http.StatusTooManyRequests, "rate_limit_error", "provider temporarily unavailable")
+	if recorder.Body.Len() == 0 {
+		t.Fatal("response body is empty")
+	}
+	if a.callCount() != 1 || b.callCount() != 0 {
+		t.Fatalf("calls = a:%d b:%d, want a:1 b:0", a.callCount(), b.callCount())
+	}
+	entry := h.logs.onlyEntry(t)
+	assertAttemptLog(t, entry, 0, "a", "m", "", http.StatusTooManyRequests, llmdomain.FailureRateLimit)
+}
+
+func TestTransientExhaustedWithCooledFallbackReturnsMappedError(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	store := newFakeCooldownStore()
+	err := store.UpsertCooldown(t.Context(), llmdomain.Cooldown{
+		Zone: "work", Provider: "b", TokenDigest: "", ModelID: "m",
+		Kind: llmdomain.CooldownKindModelUnsupported, Reason: "model_unsupported",
+		Until: base.Add(time.Hour), UpdatedAt: base,
+	})
+	if err != nil {
+		t.Fatalf("seed cooldown: %v", err)
+	}
+	a := newAttemptProvider("a")
+	b := newAttemptProvider("b")
+	a.respond = respondFailure(http.StatusServiceUnavailable, llmdomain.FailureTransient, 0, `{"type":"error"}`)
+	b.respond = respondOK()
+	h := newAttemptsHarness(t, []llmdomain.Provider{a, b}, func(cfg *Config) {
+		cfg.Cooldowns = store
+		cfg.MaxTransientRetries = 1
+		cfg.Aliases = workAlias(Target{ProviderID: "a", Model: "m"}, Target{ProviderID: "b", Model: "m"})
+	})
+
+	recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"smart"}`)
+	assertAnthropicError(t, recorder, http.StatusNotFound, "not_found_error", "model not supported")
+	if recorder.Body.Len() == 0 {
+		t.Fatal("response body is empty")
+	}
+	if a.callCount() != 2 || b.callCount() != 0 {
+		t.Fatalf("calls = a:%d b:%d, want a:2 b:0", a.callCount(), b.callCount())
+	}
+	entries := h.logs.entriesCopy()
+	if len(entries) != 2 {
+		t.Fatalf("log rows = %d, want 2: %+v", len(entries), entries)
+	}
+	assertAttemptLog(t, entries[0], 0, "a", "m", "", http.StatusServiceUnavailable, llmdomain.FailureTransient)
+	assertAttemptLog(t, entries[1], 1, "a", "m", "", http.StatusServiceUnavailable, llmdomain.FailureTransient)
+}
+
 func TestAttemptAbortSlowTTFTFallsBack(t *testing.T) {
 	t.Parallel()
 

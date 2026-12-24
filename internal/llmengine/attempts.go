@@ -136,9 +136,10 @@ func (e *Engine) executeAttempts(w http.ResponseWriter, r *http.Request, req *pr
 			return
 		}
 	}
-	if loop.attemptIndex == 0 {
-		writeCooldownError(w, skippedKind)
-	}
+	// The loop reaches here only when every target was either skipped by an
+	// active cooldown or allowed a fallback that was never dialed. Write a
+	// terminal mapped error so the client never receives an empty 200.
+	writeCooldownError(w, skippedKind)
 }
 
 func (e *Engine) runTarget(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, hasFallback bool, loop *attemptLoop) targetOutcome {
