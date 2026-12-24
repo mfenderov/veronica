@@ -61,5 +61,9 @@ func TestArchitecture(t *testing.T) {
 		// LLM domain types, failure policy, and repository interfaces
 		goarch.Layer("llmdomain", "internal/llmdomain").
 			MayOnlyImport(),
+
+		// Secret redaction, keystores, key files, and envelope AEAD
+		goarch.Layer("secret", "internal/secret").
+			MayOnlyImport(),
 	)
 }
