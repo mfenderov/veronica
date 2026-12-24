@@ -32,6 +32,7 @@ var errUpstreamResponseTooLarge = errors.New("upstream response too large")
 // Config configures an Engine.
 type Config struct {
 	Version             string
+	ConfigPath          string
 	DefaultZone         llmdomain.Zone
 	Zones               []llmdomain.Zone
 	Providers           []llmdomain.Provider
@@ -39,6 +40,7 @@ type Config struct {
 	Logs                llmdomain.RequestLogStore
 	ModelCache          llmdomain.ModelCacheStore
 	Cooldowns           llmdomain.CooldownStore
+	RuntimeState        llmdomain.RuntimeStateStore
 	Now                 func() time.Time
 	MaxBodyBytes        int64
 	TTFTTimeout         time.Duration
@@ -55,6 +57,7 @@ type Config struct {
 // Engine routes requests, forwards upstream responses, and records attempt logs.
 type Engine struct {
 	version             string
+	configPath          string
 	defaultZone         llmdomain.Zone
 	zones               map[llmdomain.Zone]struct{}
 	providers           map[string]llmdomain.Provider
@@ -63,6 +66,8 @@ type Engine struct {
 	logs                llmdomain.RequestLogStore
 	modelCache          llmdomain.ModelCacheStore
 	cooldowns           llmdomain.CooldownStore
+	runtimeState        llmdomain.RuntimeStateStore
+	events              *eventHub
 	now                 func() time.Time
 	maxBodyBytes        int64
 	ttftTimeout         time.Duration
@@ -94,6 +99,7 @@ func New(cfg Config) (*Engine, error) {
 	}
 	return &Engine{
 		version:             cfg.Version,
+		configPath:          cfg.ConfigPath,
 		defaultZone:         cfg.DefaultZone,
 		zones:               zones,
 		providers:           providers,
@@ -102,6 +108,8 @@ func New(cfg Config) (*Engine, error) {
 		logs:                cfg.Logs,
 		modelCache:          cfg.ModelCache,
 		cooldowns:           cfg.Cooldowns,
+		runtimeState:        cfg.RuntimeState,
+		events:              newEventHub(),
 		now:                 defaultNow(cfg.Now),
 		maxBodyBytes:        defaultMaxBodyBytesValue(cfg.MaxBodyBytes),
 		ttftTimeout:         ttftTimeoutOrDefault(cfg.TTFTTimeout),
@@ -198,7 +206,7 @@ func (e *Engine) prepareRequest(w http.ResponseWriter, r *http.Request, path str
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	targets, apiErr := e.resolveTargets(zone, parsed.model)
+	targets, apiErr := e.resolveTargets(r.Context(), zone, parsed.model)
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -323,6 +331,7 @@ func (e *Engine) logAttempt(ctx context.Context, entry llmdomain.RequestLog) {
 	if err := e.logs.InsertRequestLog(context.WithoutCancel(ctx), entry); err != nil {
 		slog.Error("llm request log write failed", "error", err)
 	}
+	e.events.publish(llmdomain.RequestEventFromLog(entry))
 }
 
 func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, res *attemptResult) {
@@ -456,16 +465,20 @@ func (e *Engine) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)
 		return
 	}
+	ctx := r.Context()
 	rows := make([]modelRow, 0)
 	for _, provider := range e.providersInZone(zone) {
-		entries, err := e.loadModels(r.Context(), provider)
+		if !e.providerEnabled(ctx, provider.ID()) {
+			continue
+		}
+		entries, err := e.loadModels(ctx, provider)
 		if err != nil {
 			writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream request failed")
 			return
 		}
-		rows = appendProviderModels(rows, provider.ID(), entries)
+		rows = appendProviderModels(rows, provider.ID(), e.enabledModelEntries(ctx, provider.ID(), entries))
 	}
-	rows = append(rows, e.aliasRows(zone)...)
+	rows = append(rows, e.aliasRows(ctx, zone)...)
 	payload, _ := json.Marshal(modelListResponse{Data: rows, HasMore: false})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -474,14 +487,10 @@ func (e *Engine) handleModels(w http.ResponseWriter, r *http.Request) {
 
 func appendProviderModels(rows []modelRow, providerID string, entries []llmdomain.ModelCacheEntry) []modelRow {
 	for _, entry := range entries {
-		displayName := entry.DisplayName
-		if displayName == "" {
-			displayName = entry.ModelID
-		}
 		rows = append(rows, modelRow{
 			Type:        "model",
 			ID:          providerID + "/" + entry.ModelID,
-			DisplayName: displayName,
+			DisplayName: displayNameOrDefault(entry.DisplayName, entry.ModelID),
 		})
 	}
 	return rows
@@ -532,7 +541,7 @@ func (e *Engine) loadModels(ctx context.Context, provider llmdomain.Provider) ([
 	return entries, nil
 }
 
-func (e *Engine) aliasRows(zone llmdomain.Zone) []modelRow {
+func (e *Engine) aliasRows(ctx context.Context, zone llmdomain.Zone) []modelRow {
 	zoneAliases := e.aliases[zone]
 	if len(zoneAliases) == 0 {
 		return nil
@@ -541,6 +550,9 @@ func (e *Engine) aliasRows(zone llmdomain.Zone) []modelRow {
 	rows := make([]modelRow, 0, len(names))
 	for _, name := range names {
 		alias := zoneAliases[name]
+		if !e.aliasHasEnabledTarget(ctx, alias) {
+			continue
+		}
 		target := alias.Target.ProviderID + "/" + alias.Target.Model
 		rows = append(rows, modelRow{
 			Type:        "model",
@@ -549,4 +561,13 @@ func (e *Engine) aliasRows(zone llmdomain.Zone) []modelRow {
 		})
 	}
 	return rows
+}
+
+func (e *Engine) aliasHasEnabledTarget(ctx context.Context, alias Alias) bool {
+	for _, target := range aliasTargets(alias) {
+		if e.targetEnabled(ctx, target) {
+			return true
+		}
+	}
+	return false
 }

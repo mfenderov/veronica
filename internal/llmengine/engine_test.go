@@ -42,10 +42,12 @@ func (c *stepClock) Now() time.Time {
 }
 
 type fakeRequestLogs struct {
-	mu        sync.Mutex
-	entries   []llmdomain.RequestLog
-	insertErr error
-	failures  uint64
+	mu           sync.Mutex
+	entries      []llmdomain.RequestLog
+	insertErr    error
+	failures     uint64
+	recentErr    error
+	recentLimits []int
 }
 
 func (f *fakeRequestLogs) InsertRequestLog(_ context.Context, entry llmdomain.RequestLog) error {
@@ -59,8 +61,14 @@ func (f *fakeRequestLogs) InsertRequestLog(_ context.Context, entry llmdomain.Re
 	return nil
 }
 
-func (f *fakeRequestLogs) RecentRequestLogs(context.Context, int) ([]llmdomain.RequestLog, error) {
-	return f.entriesCopy(), nil
+func (f *fakeRequestLogs) RecentRequestLogs(_ context.Context, limit int) ([]llmdomain.RequestLog, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recentLimits = append(f.recentLimits, limit)
+	if f.recentErr != nil {
+		return nil, f.recentErr
+	}
+	return append([]llmdomain.RequestLog(nil), f.entries...), nil
 }
 
 func (f *fakeRequestLogs) PruneRequestLogs(context.Context, time.Time, int) (int64, error) {
@@ -83,6 +91,24 @@ func (f *fakeRequestLogs) setInsertErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.insertErr = err
+}
+
+func (f *fakeRequestLogs) setFailures(n uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failures = n
+}
+
+func (f *fakeRequestLogs) setRecentErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recentErr = err
+}
+
+func (f *fakeRequestLogs) recentLimitCalls() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.recentLimits...)
 }
 
 func (f *fakeRequestLogs) onlyEntry(t *testing.T) llmdomain.RequestLog {

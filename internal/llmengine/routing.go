@@ -1,6 +1,7 @@
 package llmengine
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -105,22 +106,44 @@ func (e *Engine) lookupAlias(zone llmdomain.Zone, model string) (Alias, bool) {
 	return alias, true
 }
 
-func (e *Engine) resolveTargets(zone llmdomain.Zone, model string) ([]Target, *apiError) {
-	targets, apiErr := e.chainTargets(zone, model)
+func (e *Engine) resolveTargets(ctx context.Context, zone llmdomain.Zone, model string) ([]Target, *apiError) {
+	chain, apiErr := e.chainTargets(zone, model)
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	for _, target := range targets {
+	for _, target := range chain {
 		if apiErr := e.validateTarget(zone, target); apiErr != nil {
 			return nil, apiErr
 		}
 	}
-	return targets, nil
+	enabled := e.filterEnabledTargets(ctx, chain)
+	if len(enabled) == 0 {
+		return nil, &apiError{
+			status:  http.StatusNotFound,
+			kind:    errorTypeNotFound,
+			message: "model not available",
+		}
+	}
+	return enabled, nil
+}
+
+func (e *Engine) filterEnabledTargets(ctx context.Context, chain []Target) []Target {
+	enabled := make([]Target, 0, len(chain))
+	for _, target := range chain {
+		if e.targetEnabled(ctx, target) {
+			enabled = append(enabled, target)
+		}
+	}
+	return enabled
+}
+
+func aliasTargets(alias Alias) []Target {
+	return append([]Target{alias.Target}, alias.Fallbacks...)
 }
 
 func (e *Engine) chainTargets(zone llmdomain.Zone, model string) ([]Target, *apiError) {
 	if alias, ok := e.lookupAlias(zone, model); ok {
-		return append([]Target{alias.Target}, alias.Fallbacks...), nil
+		return aliasTargets(alias), nil
 	}
 	providerID, modelID, err := llmdomain.ParseTarget(model)
 	if err != nil {

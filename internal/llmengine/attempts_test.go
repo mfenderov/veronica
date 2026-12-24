@@ -28,8 +28,11 @@ type fakeCooldownStore struct {
 	rows        map[cooldownKey]llmdomain.Cooldown
 	activeErr   error
 	upsertErr   error
+	listErr     error
+	clearErr    error
 	activeCalls int
 	upserts     int
+	clears      []llmdomain.CooldownQuery
 }
 
 func newFakeCooldownStore() *fakeCooldownStore {
@@ -75,6 +78,10 @@ func (f *fakeCooldownStore) ActiveCooldown(_ context.Context, q llmdomain.Cooldo
 func (f *fakeCooldownStore) ClearCooldown(_ context.Context, q llmdomain.CooldownQuery) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.clears = append(f.clears, q)
+	if f.clearErr != nil {
+		return f.clearErr
+	}
 	for key := range f.rows {
 		if key.zone != q.Zone || key.provider != q.Provider || key.digest != q.TokenDigest {
 			continue
@@ -90,6 +97,9 @@ func (f *fakeCooldownStore) ClearCooldown(_ context.Context, q llmdomain.Cooldow
 func (f *fakeCooldownStore) ListCooldowns(_ context.Context, now time.Time) ([]llmdomain.Cooldown, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	out := make([]llmdomain.Cooldown, 0, len(f.rows))
 	for _, cd := range f.rows {
 		if cd.Until.After(now) {
@@ -128,6 +138,24 @@ func (f *fakeCooldownStore) setUpsertErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.upsertErr = err
+}
+
+func (f *fakeCooldownStore) setListErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listErr = err
+}
+
+func (f *fakeCooldownStore) setClearErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clearErr = err
+}
+
+func (f *fakeCooldownStore) clearQueries() []llmdomain.CooldownQuery {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]llmdomain.CooldownQuery(nil), f.clears...)
 }
 
 func (f *fakeCooldownStore) upsertCount() int {
