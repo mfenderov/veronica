@@ -57,5 +57,9 @@ func TestArchitecture(t *testing.T) {
 		// Environment sanitization for modernc libc
 		goarch.Layer("envclean", "internal/envclean").
 			MayOnlyImport(),
+
+		// LLM domain types, failure policy, and repository interfaces
+		goarch.Layer("llmdomain", "internal/llmdomain").
+			MayOnlyImport(),
 	)
 }
