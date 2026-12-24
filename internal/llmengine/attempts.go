@@ -52,6 +52,26 @@ type attemptLoop struct {
 	attemptIndex int
 	hasLast      bool
 	lastTarget   Target
+	retained     *attemptResult
+}
+
+func (l *attemptLoop) retainFailure(res *attemptResult) {
+	l.clearRetained()
+	l.retained = res
+}
+
+func (l *attemptLoop) clearRetained() {
+	if l.retained == nil {
+		return
+	}
+	l.retained.cleanup()
+	l.retained = nil
+}
+
+func (l *attemptLoop) takeRetained() *attemptResult {
+	res := l.retained
+	l.retained = nil
+	return res
 }
 
 func (l *attemptLoop) nextRecord(target Target) attemptRecord {
@@ -108,6 +128,7 @@ type attemptResult struct {
 	attemptDone    <-chan struct{}
 	ttft           *ttftTimer
 	streamFailure  *streamPrecommitFailure
+	logged         bool
 }
 
 func (r *attemptResult) cleanup() {
@@ -167,13 +188,22 @@ func (e *Engine) executeAttempts(w http.ResponseWriter, r *http.Request, req *pr
 			}
 			continue
 		}
+		loop.clearRetained()
 		if e.runTarget(w, r, req, spec, digest, i+1 < len(req.targets), loop) == targetFinished {
 			return
 		}
 	}
-	// The loop reaches here only when every target was either skipped by an
-	// active cooldown or allowed a fallback that was never dialed. Write a
-	// terminal mapped error so the client never receives an empty 200.
+	e.writeUnreachedTerminal(w, r, req, loop, skippedKind)
+}
+
+func (e *Engine) writeUnreachedTerminal(w http.ResponseWriter, r *http.Request, req *preparedRequest, loop *attemptLoop, skippedKind llmdomain.CooldownKind) {
+	if res := loop.takeRetained(); res != nil {
+		e.writeTerminalFailure(w, r, req, res)
+		res.cleanup()
+		return
+	}
+	// No target was attempted: every target was skipped by an active cooldown.
+	// Write a terminal mapped error so the client never receives an empty 200.
 	writeCooldownError(w, skippedKind)
 }
 
@@ -185,7 +215,7 @@ func (e *Engine) runTarget(w http.ResponseWriter, r *http.Request, req *prepared
 	state := &targetState{}
 	for {
 		res := e.runAttempt(r.Context(), req, spec, loop.nextRecord(spec.target))
-		switch e.handleAttempt(w, r, req, spec, digest, state, res, hasFallback) {
+		switch e.handleAttempt(w, r, req, spec, digest, state, res, hasFallback, loop) {
 		case stepFallback:
 			return targetFallback
 		case stepDone:
@@ -256,11 +286,25 @@ func stopTTFTTimer(timer *ttftTimer, done <-chan struct{}) {
 	}
 }
 
-func (e *Engine) handleAttempt(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) stepResult {
-	defer res.cleanup()
+type handledAttempt struct {
+	step     stepResult
+	retained *attemptResult
+}
+
+func (e *Engine) handleAttempt(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool, loop *attemptLoop) stepResult {
+	handled := e.processAttempt(w, r, req, spec, digest, state, res, hasFallback)
+	if handled.retained != nil {
+		loop.retainFailure(handled.retained)
+	} else {
+		res.cleanup()
+	}
+	return handled.step
+}
+
+func (e *Engine) processAttempt(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) handledAttempt {
 	if res.callerCanceled {
 		e.logUnreportedFailure(r.Context(), req, res.rec, statusClientClosed, llmdomain.FailureClientCanceled)
-		return stepDone
+		return handledAttempt{step: stepDone}
 	}
 	if res.failure == nil {
 		return e.handleSuccessAttempt(w, r, req, spec, digest, state, res, hasFallback)
@@ -268,35 +312,35 @@ func (e *Engine) handleAttempt(w http.ResponseWriter, r *http.Request, req *prep
 	return e.decideAndHandleFailure(w, r, req, spec, digest, state, res, hasFallback)
 }
 
-func (e *Engine) handleSuccessAttempt(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) stepResult {
+func (e *Engine) handleSuccessAttempt(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) handledAttempt {
 	if !isEventStream(res.response.Header.Get("Content-Type")) {
 		e.writeUpstreamSuccess(w, r, req, res.rec, res.response, res.body)
-		return stepDone
+		return handledAttempt{step: stepDone}
 	}
 	outcome := e.streamResponse(w, r, req, res)
 	if outcome.committed {
-		return stepDone
+		return handledAttempt{step: stepDone}
 	}
 	if outcome.canceled {
 		e.logUnreportedFailure(r.Context(), req, res.rec, statusClientClosed, llmdomain.FailureClientCanceled)
-		return stepDone
+		return handledAttempt{step: stepDone}
 	}
 	res.failure = &llmdomain.FailureInfo{Class: outcome.failure.class}
 	res.streamFailure = outcome.failure
 	return e.decideAndHandleFailure(w, r, req, spec, digest, state, res, hasFallback)
 }
 
-func (e *Engine) decideAndHandleFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) stepResult {
+func (e *Engine) decideAndHandleFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) handledAttempt {
 	action := e.decideFailure(r.Context(), req, spec, digest, state, res, hasFallback)
 	if action == actionTerminal {
 		e.writeTerminalFailure(w, r, req, res)
-		return stepDone
+		return handledAttempt{step: stepDone}
 	}
 	e.logFailureAttempt(r.Context(), req, res)
 	if action == actionFallback {
-		return stepFallback
+		return handledAttempt{step: stepFallback, retained: res}
 	}
-	return stepRetry
+	return handledAttempt{step: stepRetry}
 }
 
 func (e *Engine) decideFailure(ctx context.Context, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) failureAction {
@@ -446,6 +490,10 @@ func (e *Engine) targetBlocked(ctx context.Context, zone llmdomain.Zone, target 
 }
 
 func (e *Engine) logFailureAttempt(ctx context.Context, req *preparedRequest, res *attemptResult) {
+	if res.logged {
+		return
+	}
+	res.logged = true
 	if res.streamFailure != nil {
 		e.logStreamFailure(ctx, req, res)
 		return
@@ -469,16 +517,24 @@ func (e *Engine) logStreamFailure(ctx context.Context, req *preparedRequest, res
 
 func (e *Engine) writeTerminalFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, res *attemptResult) {
 	if res.streamFailure != nil {
-		e.logStreamFailure(r.Context(), req, res)
+		if !res.logged {
+			res.logged = true
+			e.logStreamFailure(r.Context(), req, res)
+		}
 		status, typ, message := streamTerminalError(res.streamFailure)
 		writeAnthropicError(w, status, typ, message)
 		return
 	}
 	if res.transport {
+		if res.logged {
+			writeTransportFailureResponse(w, r)
+			return
+		}
+		res.logged = true
 		e.handleTransportFailure(w, r, req, res.rec)
 		return
 	}
-	e.writeUpstreamFailure(w, r, req, res.rec, res.response, res.body)
+	e.writeUpstreamFailure(w, r, req, res)
 }
 
 func writeCooldownError(w http.ResponseWriter, kind llmdomain.CooldownKind) {

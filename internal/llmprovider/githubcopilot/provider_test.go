@@ -926,7 +926,7 @@ func TestModelRoutingUsesSupportedEndpoints(t *testing.T) {
 			body       string
 			wantStatus int
 		}{
-			{name: "upstream non 200", status: http.StatusInternalServerError, body: "secret-error-body", wantStatus: http.StatusInternalServerError},
+			{name: "upstream non 200", status: http.StatusInternalServerError, body: "secret-error-body", wantStatus: http.StatusBadGateway},
 			{name: "malformed json", status: http.StatusOK, body: "not-json-secret-body", wantStatus: http.StatusBadGateway},
 			{name: "oversized body", status: http.StatusOK, body: strings.Repeat("x", maxModelsBodyBytes+1), wantStatus: http.StatusBadGateway},
 		}
@@ -964,8 +964,8 @@ func TestModelRoutingUsesSupportedEndpoints(t *testing.T) {
 				if resp.Failure == nil || resp.Failure.Class != llmdomain.FailureTransient {
 					t.Errorf("failure = %#v, want transient", resp.Failure)
 				}
-				if resp.Failure != nil && resp.Failure.Hint != "" {
-					t.Errorf("failure hint = %q, want empty", resp.Failure.Hint)
+				if resp.Failure != nil && resp.Failure.Hint != "github copilot upstream request failed" {
+					t.Errorf("failure hint = %q, want fixed transient hint", resp.Failure.Hint)
 				}
 				if body := readBodyClose(t, resp); body != "" {
 					t.Errorf("response body = %q, want empty", body)
@@ -1842,18 +1842,32 @@ func TestPATAndOAuthExchangeFlows(t *testing.T) {
 					Model: "claude-sonnet",
 					Body:  []byte(`{"model":"claude-sonnet","messages":[{"role":"user","content":"hi"}]}`),
 				})
-				if err == nil {
-					t.Fatalf("Messages() error = nil, response = %#v; want exchange error", resp)
+				if err != nil {
+					t.Fatalf("Messages() error = %v, want classified failure response", err)
 				}
-				if resp != nil {
-					t.Errorf("Messages() response = %#v, want nil", resp)
+				if resp == nil {
+					t.Fatal("Messages() response = nil, want classified failure response")
 				}
-				if strings.Contains(err.Error(), tc.secret) || strings.Contains(err.Error(), "secret-error-body") ||
-					strings.Contains(err.Error(), "not-json-secret") {
-					t.Errorf("Messages() error leaked secret: %q", err.Error())
+				if resp.StatusCode != http.StatusBadGateway {
+					t.Errorf("status = %d, want 502", resp.StatusCode)
 				}
-				if tc.wantNoText != "" && strings.Contains(err.Error(), tc.wantNoText) {
-					t.Errorf("Messages() error echoed raw endpoint: %q", err.Error())
+				if resp.Failure == nil || resp.Failure.Class != llmdomain.FailureTransient {
+					t.Errorf("failure = %#v, want transient", resp.Failure)
+				}
+				if resp.Failure == nil || resp.Failure.Hint != "github copilot upstream request failed" {
+					t.Errorf("failure hint = %q, want fixed transient hint", resp.Failure.Hint)
+				}
+				body := readBodyClose(t, resp)
+				if body != "" {
+					t.Errorf("response body = %q, want empty", body)
+				}
+				if tc.wantNoText != "" && resp.Failure != nil && strings.Contains(resp.Failure.Hint, tc.wantNoText) {
+					t.Errorf("Messages() error echoed raw endpoint: %q", resp.Failure.Hint)
+				}
+				if resp.Failure != nil && (strings.Contains(resp.Failure.Hint, tc.secret) ||
+					strings.Contains(resp.Failure.Hint, "secret-error-body") ||
+					strings.Contains(resp.Failure.Hint, "not-json-secret")) {
+					t.Errorf("Messages() failure leaked secret: %q", resp.Failure.Hint)
 				}
 				if got := modelsHits.Load(); got != 0 {
 					t.Errorf("models hits = %d, want 0", got)

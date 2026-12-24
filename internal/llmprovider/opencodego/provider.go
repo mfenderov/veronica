@@ -37,6 +37,7 @@ const (
 	maxCountTokensBodyBytes      = 1 << 20
 	maxCommandOutputBytes        = 4 << 10
 	maxRetryAfter                = 24 * time.Hour
+	commandWaitDelay             = 5 * time.Second
 )
 
 var (
@@ -278,13 +279,18 @@ func defaultRunCommand(ctx context.Context, argv []string) ([]byte, error) {
 		return nil, errors.New("opencodego: credential command is empty")
 	}
 	stdout := cappedBuffer{limit: maxCommandOutputBytes}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	if err := runCredentialCommand(ctx, argv, &stdout, commandWaitDelay); err != nil {
 		clear(stdout.buf)
 		return nil, errors.New("opencodego: credential command failed")
 	}
 	return stdout.buf, nil
+}
+
+func runCredentialCommand(ctx context.Context, argv []string, stdout io.Writer, waitDelay time.Duration) error {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdout = stdout
+	cmd.WaitDelay = waitDelay
+	return cmd.Run()
 }
 
 // ID returns the configured provider ID.
@@ -341,6 +347,9 @@ func (p *Provider) Messages(ctx context.Context, req llmdomain.AttemptRequest) (
 		return nil, err
 	}
 	copyRequestHeaders(httpReq.Header, req.Header)
+	if httpReq.Header.Get("Content-Type") == "" {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
 	httpReq.Header.Set("Authorization", "Bearer "+string(cred))
 	clear(cred)
 	httpReq.Header.Set("User-Agent", p.userAgent())

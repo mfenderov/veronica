@@ -257,6 +257,13 @@ func (e *Engine) handleTransportFailure(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	e.logUnreportedFailure(r.Context(), req, rec, http.StatusBadGateway, llmdomain.FailureTransient)
+	writeTransportFailureResponse(w, r)
+}
+
+func writeTransportFailureResponse(w http.ResponseWriter, r *http.Request) {
+	if r.Context().Err() != nil {
+		return
+	}
 	writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream request failed")
 }
 
@@ -277,6 +284,14 @@ func (e *Engine) writeBoundedReadFailure(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	e.handleTransportFailure(w, r, req, rec)
+}
+
+func writeBoundedReadFailureResponse(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errUpstreamResponseTooLarge) {
+		writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream response too large")
+		return
+	}
+	writeTransportFailureResponse(w, r)
 }
 
 func readBoundedBody(body io.Reader, limit int64) ([]byte, error) {
@@ -310,12 +325,26 @@ func (e *Engine) logAttempt(ctx context.Context, entry llmdomain.RequestLog) {
 	}
 }
 
-func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, resp *llmdomain.UpstreamResponse, body io.ReadCloser) {
-	responseBodyBytes, err := readBoundedBody(body, e.maxBodyBytes)
+func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, res *attemptResult) {
+	responseBodyBytes, err := readBoundedBody(res.body, e.maxBodyBytes)
 	if err != nil {
-		e.writeBoundedReadFailure(w, r, req, rec, err)
+		e.writeTerminalReadFailure(w, r, req, res, err)
 		return
 	}
+	writeUpstreamFailureResponse(w, res.response, responseBodyBytes)
+	e.logTerminalUpstreamFailure(r.Context(), req, res)
+}
+
+func (e *Engine) writeTerminalReadFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, res *attemptResult, err error) {
+	if res.logged {
+		writeBoundedReadFailureResponse(w, r, err)
+		return
+	}
+	res.logged = true
+	e.writeBoundedReadFailure(w, r, req, res.rec, err)
+}
+
+func writeUpstreamFailureResponse(w http.ResponseWriter, resp *llmdomain.UpstreamResponse, responseBodyBytes []byte) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
@@ -328,7 +357,14 @@ func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, re
 	} else {
 		_, _ = w.Write(anthropicErrorJSON(failureErrorType(resp.Failure.Class), "upstream error"))
 	}
-	e.logUpstreamFailure(r.Context(), req, rec, resp)
+}
+
+func (e *Engine) logTerminalUpstreamFailure(ctx context.Context, req *preparedRequest, res *attemptResult) {
+	if res.logged {
+		return
+	}
+	res.logged = true
+	e.logUpstreamFailure(ctx, req, res.rec, res.response)
 }
 
 func (e *Engine) logUpstreamFailure(ctx context.Context, req *preparedRequest, rec attemptRecord, resp *llmdomain.UpstreamResponse) {

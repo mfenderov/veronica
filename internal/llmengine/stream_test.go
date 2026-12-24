@@ -792,6 +792,102 @@ func TestIdleTimeoutLogsIdleTimeoutAndErrorFrame(t *testing.T) {
 	assertAttemptLog(t, entry, 0, "a", "m", "", http.StatusOK, llmdomain.FailureIdleTimeout)
 }
 
+func TestPreambleTimeoutFallsBackToHealthyProvider(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{
+			name: "ttft timeout falls back",
+			mutate: func(cfg *Config) {
+				cfg.TTFTTimeout = 20 * time.Millisecond
+				cfg.MaxTransientRetries = -1
+			},
+		},
+		{
+			name: "idle timeout falls back",
+			mutate: func(cfg *Config) {
+				cfg.IdleTimeout = 20 * time.Millisecond
+				cfg.MaxTransientRetries = -1
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := newAttemptProvider("a")
+			b := newAttemptProvider("b")
+			a.respond = func(ctx context.Context, _ llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+				return streamUpstream(newBlockingStreamBody([]byte(sseMessageStart), ctx.Done(), nil)), nil
+			}
+			b.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+				return sseUpstream(sampleSSEStream), nil
+			}
+			h := newAttemptsHarness(t, []llmdomain.Provider{a, b}, func(cfg *Config) {
+				tc.mutate(cfg)
+				cfg.Aliases = workAlias(Target{ProviderID: "a", Model: "m"}, Target{ProviderID: "b", Model: "m"})
+			})
+
+			recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"smart"}`)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body.String())
+			}
+			if recorder.Body.String() != sampleSSEStream {
+				t.Errorf("body = %q, want fallback stream", recorder.Body.String())
+			}
+			if a.callCount() != 1 || b.callCount() != 1 {
+				t.Fatalf("calls = a:%d b:%d, want a:1 b:1", a.callCount(), b.callCount())
+			}
+			entries := h.logs.entriesCopy()
+			if len(entries) != 2 {
+				t.Fatalf("log rows = %d, want 2: %+v", len(entries), entries)
+			}
+			assertAttemptLog(t, entries[0], 0, "a", "m", "", http.StatusOK, llmdomain.FailureTransient)
+			assertAttemptLog(t, entries[1], 1, "b", "m", "a/m", http.StatusOK, "")
+		})
+	}
+}
+
+func TestPostCommitInBandErrorForwardedThenGenericFrameOnEOF(t *testing.T) {
+	t.Parallel()
+
+	a := newAttemptProvider("a")
+	b := newAttemptProvider("b")
+	body := &scriptedBody{chunks: [][]byte{
+		[]byte(sseMessageStart),
+		[]byte(sseContentDelta),
+		[]byte(sseOverloadedEvent),
+	}}
+	a.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+		return streamUpstream(body), nil
+	}
+	b.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+		return sseUpstream(sampleSSEStream), nil
+	}
+	h := newAttemptsHarness(t, []llmdomain.Provider{a, b}, func(cfg *Config) {
+		cfg.Aliases = workAlias(Target{ProviderID: "a", Model: "m"}, Target{ProviderID: "b", Model: "m"})
+	})
+
+	recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"smart"}`)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	wantBody := sseMessageStart + sseContentDelta + sseOverloadedEvent + wantStreamErrorFrame
+	if recorder.Body.String() != wantBody {
+		t.Errorf("body = %q, want %q", recorder.Body.String(), wantBody)
+	}
+	if a.callCount() != 1 || b.callCount() != 0 {
+		t.Fatalf("calls = a:%d b:%d, want a:1 b:0", a.callCount(), b.callCount())
+	}
+	if !body.closed.Load() {
+		t.Error("upstream stream body was not closed")
+	}
+	entry := h.logs.onlyEntry(t)
+	assertAttemptLog(t, entry, 0, "a", "m", "", http.StatusOK, llmdomain.FailureStreamTruncated)
+}
+
 func TestPreambleTimeoutReturns503(t *testing.T) {
 	t.Parallel()
 

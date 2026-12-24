@@ -341,9 +341,43 @@ func (p *Provider) authEntry(ctx context.Context) (authEntry, *llmdomain.Upstrea
 		return p.mintAuth(mintCtx, kind, raw, digest)
 	})
 	if err != nil {
+		if failure := failureFromError(err); failure != nil {
+			return authEntry{}, failure, nil
+		}
 		return authEntry{}, nil, err
 	}
 	return entry, nil, nil
+}
+
+type upstreamFailureError struct {
+	failure *llmdomain.UpstreamResponse
+}
+
+func (e *upstreamFailureError) Error() string {
+	return "githubcopilot: " + e.failure.Failure.Hint
+}
+
+func newUpstreamFailureError(failure *llmdomain.UpstreamResponse) error {
+	return &upstreamFailureError{failure: failure}
+}
+
+func failureFromError(err error) *llmdomain.UpstreamResponse {
+	var failureErr *upstreamFailureError
+	if !errors.As(err, &failureErr) {
+		return nil
+	}
+	return cloneFailure(failureErr.failure)
+}
+
+func cloneFailure(failure *llmdomain.UpstreamResponse) *llmdomain.UpstreamResponse {
+	cloned := *failure
+	cloned.Header = failure.Header.Clone()
+	cloned.Body = io.NopCloser(strings.NewReader(""))
+	if failure.Failure != nil {
+		info := *failure.Failure
+		cloned.Failure = &info
+	}
+	return &cloned
 }
 
 func authCacheKey(kind credentialKind, digest string) string {
@@ -361,17 +395,17 @@ func (p *Provider) mintAuth(ctx context.Context, kind credentialKind, raw []byte
 }
 
 func (p *Provider) mintPAT(ctx context.Context, raw []byte, digest string) (authEntry, time.Time, error) {
-	body, err := p.fetchAuthPayload(ctx, p.githubAPIBase+"/copilot_internal/user", "Bearer "+string(raw), integrationIDPat)
-	if err != nil {
-		return authEntry{}, time.Time{}, err
+	body, header, failure := p.fetchAuthPayload(ctx, p.githubAPIBase+"/copilot_internal/user", "Bearer "+string(raw), integrationIDPat, false)
+	if failure != nil {
+		return authEntry{}, time.Time{}, newUpstreamFailureError(failure)
 	}
-	var payload copilotUserPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return authEntry{}, time.Time{}, errors.New("githubcopilot: decode copilot user response")
+	var payload *copilotUserPayload
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return authEntry{}, time.Time{}, newUpstreamFailureError(transientFailureResponse(header))
 	}
 	apiBase, err := p.resolveEndpoint(payload.Endpoints.API)
 	if err != nil {
-		return authEntry{}, time.Time{}, err
+		return authEntry{}, time.Time{}, newUpstreamFailureError(transientFailureResponse(header))
 	}
 	entry := authEntry{
 		digest:        digest,
@@ -384,20 +418,17 @@ func (p *Provider) mintPAT(ctx context.Context, raw []byte, digest string) (auth
 
 func (p *Provider) mintOAuth(ctx context.Context, raw []byte, digest string) (authEntry, time.Time, error) {
 	integrationID := p.oauthIntegrationID()
-	body, err := p.fetchAuthPayload(ctx, p.githubAPIBase+"/copilot_internal/v2/token", "token "+string(raw), integrationID)
-	if err != nil {
-		return authEntry{}, time.Time{}, err
+	body, header, failure := p.fetchAuthPayload(ctx, p.githubAPIBase+"/copilot_internal/v2/token", "token "+string(raw), integrationID, true)
+	if failure != nil {
+		return authEntry{}, time.Time{}, newUpstreamFailureError(failure)
 	}
-	var payload copilotTokenPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return authEntry{}, time.Time{}, errors.New("githubcopilot: decode copilot token response")
-	}
-	if payload.Token == "" {
-		return authEntry{}, time.Time{}, errors.New("githubcopilot: copilot token response missing token")
+	var payload *copilotTokenPayload
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil || payload.Token == "" {
+		return authEntry{}, time.Time{}, newUpstreamFailureError(transientFailureResponse(header))
 	}
 	apiBase, err := p.resolveEndpoint(payload.Endpoints.API)
 	if err != nil {
-		return authEntry{}, time.Time{}, err
+		return authEntry{}, time.Time{}, newUpstreamFailureError(transientFailureResponse(header))
 	}
 	expiresAt := p.now().Add(oauthDefaultTTL)
 	if payload.ExpiresAt > 0 {
@@ -427,79 +458,90 @@ func (p *Provider) resolveEndpoint(raw string) (string, error) {
 	return validateEndpointAPI(raw, p.githubHost)
 }
 
-func (p *Provider) fetchAuthPayload(ctx context.Context, rawURL, authorization, integrationID string) ([]byte, error) {
+func (p *Provider) fetchAuthPayload(ctx context.Context, rawURL, authorization, integrationID string, oauth bool) ([]byte, http.Header, *llmdomain.UpstreamResponse) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
-		return nil, errors.New("githubcopilot: build auth request")
+		return nil, nil, transientFailureResponse(nil)
 	}
 	req.Header.Set("Authorization", authorization)
 	applyCopilotHeaders(req.Header, integrationID, newRequestID(), "agent", false)
 	resp, err := p.unaryClient.Do(req)
 	if err != nil {
-		return nil, errors.New("githubcopilot: auth request failed")
+		return nil, nil, transientFailureResponse(nil)
 	}
 	defer resp.Body.Close()
 	if !isSuccessStatus(resp.StatusCode) {
-		return nil, fmt.Errorf("githubcopilot: auth request failed with status %d", resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxAuthBodyBytes))
+		return nil, nil, p.exchangeFailureResponse(resp.StatusCode, body, resp.Header, oauth)
 	}
 	body, err := readLimitedBody(resp.Body, maxAuthBodyBytes)
 	if err != nil {
-		return nil, errors.New("githubcopilot: read auth response failed")
+		return nil, nil, transientFailureResponse(resp.Header)
 	}
-	return body, nil
+	return body, resp.Header, nil
 }
 
-func (p *Provider) loadModels(ctx context.Context, entry authEntry) ([]catalogModel, error) {
+func (p *Provider) exchangeFailureResponse(status int, body []byte, header http.Header, oauth bool) *llmdomain.UpstreamResponse {
+	class := exchangeFailureClass(status, bytes.ToLower(body), oauth)
+	return classifiedFailureResponse(header, class, p.failureRetryAfter(class, header))
+}
+
+func (p *Provider) failureRetryAfter(class llmdomain.FailureClass, header http.Header) time.Duration {
+	if class != llmdomain.FailureRestricted && class != llmdomain.FailureRateLimit {
+		return 0
+	}
+	return retryAfterFromHeaders(header, p.now())
+}
+
+func (p *Provider) loadModels(ctx context.Context, entry authEntry) ([]catalogModel, *llmdomain.UpstreamResponse, error) {
 	key := "models:" + entry.digest + ":" + entry.apiBase
-	return p.models.get(ctx, key, func(mintCtx context.Context) ([]catalogModel, time.Time, error) {
-		fetched, err := p.fetchModels(mintCtx, entry)
-		if err != nil {
-			return nil, time.Time{}, err
+	models, err := p.models.get(ctx, key, func(mintCtx context.Context) ([]catalogModel, time.Time, error) {
+		fetched, failure := p.fetchModels(mintCtx, entry)
+		if failure != nil {
+			return nil, time.Time{}, newUpstreamFailureError(failure)
 		}
 		return fetched, time.Time{}, nil
 	})
+	if err != nil {
+		if failure := failureFromError(err); failure != nil {
+			return nil, failure, nil
+		}
+		return nil, nil, err
+	}
+	return models, nil, nil
 }
 
-func (p *Provider) fetchModels(ctx context.Context, entry authEntry) ([]catalogModel, error) {
+func (p *Provider) fetchModels(ctx context.Context, entry authEntry) ([]catalogModel, *llmdomain.UpstreamResponse) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.apiBase+"/models", http.NoBody)
 	if err != nil {
-		return nil, newModelFetchError(0)
+		return nil, transientFailureResponse(nil)
 	}
 	req.Header.Set("Authorization", "Bearer "+entry.bearer)
 	applyCopilotHeaders(req.Header, entry.integrationID, newRequestID(), "agent", false)
 	resp, err := p.unaryClient.Do(req)
 	if err != nil {
-		return nil, newModelFetchError(0)
+		return nil, transientFailureResponse(nil)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, newModelFetchError(resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return nil, p.modelsFailureResponse(resp.StatusCode, body, resp.Header, entry.oauth)
 	}
 	body, err := readLimitedBody(resp.Body, maxModelsBodyBytes)
 	if err != nil {
-		return nil, newModelFetchError(0)
+		return nil, transientFailureResponse(resp.Header)
 	}
 	models, err := decodeModels(body)
 	if err != nil {
-		return nil, newModelFetchError(0)
+		return nil, transientFailureResponse(resp.Header)
 	}
 	return models, nil
 }
 
-type modelFetchError struct {
-	status  int
-	message string
+func (p *Provider) modelsFailureResponse(status int, body []byte, header http.Header, oauth bool) *llmdomain.UpstreamResponse {
+	class := modelFetchFailureClass(status, bytes.ToLower(body), oauth)
+	return classifiedFailureResponse(header, class, p.failureRetryAfter(class, header))
 }
-
-func newModelFetchError(status int) *modelFetchError {
-	message := "githubcopilot: list models request failed"
-	if status != 0 {
-		message = "githubcopilot: list models failed with status " + strconv.Itoa(status)
-	}
-	return &modelFetchError{status: status, message: message}
-}
-
-func (e *modelFetchError) Error() string { return e.message }
 
 func decodeModels(body []byte) ([]catalogModel, error) {
 	var payload struct {
@@ -532,9 +574,12 @@ func (p *Provider) Messages(ctx context.Context, req llmdomain.AttemptRequest) (
 	if failure != nil {
 		return failure, nil
 	}
-	models, err := p.loadModels(ctx, entry)
+	models, failure, err := p.loadModels(ctx, entry)
 	if err != nil {
-		return modelFetchFailureResponse(err), nil
+		return nil, err
+	}
+	if failure != nil {
+		return failure, nil
 	}
 	if !hasSupportedModel(models, req.Model) {
 		return failureResponse(http.StatusBadRequest, llmdomain.FailureModelUnsupported), nil
@@ -599,13 +644,20 @@ func (p *Provider) ListModels(ctx context.Context) ([]llmdomain.ModelInfo, error
 		return nil, fmt.Errorf("githubcopilot: list models for provider %s: %w", p.id, err)
 	}
 	if failure != nil {
-		return nil, errors.New("githubcopilot: list models for provider " + p.id + ": " + failure.Failure.Hint)
+		return nil, listModelsFailure(p.id, failure)
 	}
-	models, err := p.loadModels(ctx, entry)
+	models, failure, err := p.loadModels(ctx, entry)
 	if err != nil {
 		return nil, fmt.Errorf("githubcopilot: list models for provider %s: %w", p.id, err)
 	}
+	if failure != nil {
+		return nil, listModelsFailure(p.id, failure)
+	}
 	return filterMessagesModels(models), nil
+}
+
+func listModelsFailure(providerID string, failure *llmdomain.UpstreamResponse) error {
+	return errors.New("githubcopilot: list models for provider " + providerID + ": " + failure.Failure.Hint)
 }
 
 func filterMessagesModels(models []catalogModel) []llmdomain.ModelInfo {
@@ -672,13 +724,88 @@ func failureResponse(status int, class llmdomain.FailureClass) *llmdomain.Upstre
 	}
 }
 
-func modelFetchFailureResponse(err error) *llmdomain.UpstreamResponse {
-	status := http.StatusBadGateway
-	var fetchErr *modelFetchError
-	if errors.As(err, &fetchErr) && fetchErr.status != 0 {
-		status = fetchErr.status
+func transientFailureResponse(header http.Header) *llmdomain.UpstreamResponse {
+	return classifiedFailureResponse(header, llmdomain.FailureTransient, 0)
+}
+
+func classifiedFailureResponse(header http.Header, class llmdomain.FailureClass, retryAfter time.Duration) *llmdomain.UpstreamResponse {
+	return &llmdomain.UpstreamResponse{
+		StatusCode: failureStatusForClass(class),
+		Header:     filterResponseHeaders(header),
+		Body:       io.NopCloser(strings.NewReader("")),
+		Failure: &llmdomain.FailureInfo{
+			Class:      class,
+			RetryAfter: retryAfter,
+			Hint:       failureHint(class),
+		},
 	}
-	return failureResponse(status, llmdomain.FailureTransient)
+}
+
+func failureStatusForClass(class llmdomain.FailureClass) int {
+	switch class {
+	case llmdomain.FailureAuthInvalid, llmdomain.FailureAuthExpired:
+		return http.StatusUnauthorized
+	case llmdomain.FailureRestricted:
+		return http.StatusForbidden
+	case llmdomain.FailureRateLimit:
+		return http.StatusTooManyRequests
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+func failureHint(class llmdomain.FailureClass) string {
+	switch class {
+	case llmdomain.FailureAuthInvalid:
+		return "github credential is invalid"
+	case llmdomain.FailureAuthExpired:
+		return "github credential expired"
+	case llmdomain.FailureRestricted:
+		return "github copilot access is restricted"
+	case llmdomain.FailureRateLimit:
+		return "github copilot rate limited"
+	default:
+		return "github copilot upstream request failed"
+	}
+}
+
+func exchangeFailureClass(status int, lowerBody []byte, oauth bool) llmdomain.FailureClass {
+	switch status {
+	case http.StatusUnauthorized:
+		return authFailureClass(oauth)
+	case http.StatusForbidden:
+		if containsRestrictedPhrase(lowerBody) {
+			return llmdomain.FailureRestricted
+		}
+		return llmdomain.FailureAuthInvalid
+	case http.StatusTooManyRequests:
+		return llmdomain.FailureRateLimit
+	case http.StatusRequestTimeout:
+		return llmdomain.FailureTransient
+	}
+	if status >= http.StatusInternalServerError {
+		return llmdomain.FailureTransient
+	}
+	if status >= http.StatusBadRequest && status < http.StatusInternalServerError {
+		return llmdomain.FailureAuthInvalid
+	}
+	return llmdomain.FailureTransient
+}
+
+func modelFetchFailureClass(status int, lowerBody []byte, oauth bool) llmdomain.FailureClass {
+	switch status {
+	case http.StatusUnauthorized:
+		return authFailureClass(oauth)
+	case http.StatusForbidden:
+		if containsRestrictedPhrase(lowerBody) {
+			return llmdomain.FailureRestricted
+		}
+		return llmdomain.FailureAuthInvalid
+	case http.StatusTooManyRequests:
+		return llmdomain.FailureRateLimit
+	default:
+		return llmdomain.FailureTransient
+	}
 }
 
 func isSuccessStatus(status int) bool {
@@ -690,7 +817,7 @@ func classify(status int, body []byte, header http.Header, oauth bool, now time.
 	info := &llmdomain.FailureInfo{Class: class}
 	switch class {
 	case llmdomain.FailureRestricted:
-		info.RetryAfter = restrictedRetryAfter(header, now)
+		info.RetryAfter = retryAfterFromHeaders(header, now)
 	case llmdomain.FailureRateLimit:
 		info.RetryAfter = parseRetryAfter(header.Get("Retry-After"), now)
 	}
@@ -742,7 +869,7 @@ func containsRestrictedPhrase(lowerBody []byte) bool {
 	return false
 }
 
-func restrictedRetryAfter(header http.Header, now time.Time) time.Duration {
+func retryAfterFromHeaders(header http.Header, now time.Time) time.Duration {
 	if delay, ok := parseRetryAfterHeader(header.Get("Retry-After"), now); ok {
 		return delay
 	}

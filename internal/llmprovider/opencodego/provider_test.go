@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -351,7 +354,7 @@ func TestMessagesAuthHeaderSessionUserAgentAndErrorEnvelope(t *testing.T) {
 
 		captured := make(chan capturedRequest, 1)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			captured <- capturedRequest{method: r.Method, path: r.URL.Path}
+			captured <- capturedRequest{method: r.Method, path: r.URL.Path, header: r.Header.Clone()}
 			w.WriteHeader(http.StatusOK)
 		}))
 		t.Cleanup(srv.Close)
@@ -363,8 +366,37 @@ func TestMessagesAuthHeaderSessionUserAgentAndErrorEnvelope(t *testing.T) {
 			t.Fatalf("Messages() error = %v", err)
 		}
 		t.Cleanup(func() { _ = resp.Body.Close() })
-		if got := <-captured; got.path != "/v1/messages" || got.method != http.MethodPost {
+		got := <-captured
+		if got.path != "/v1/messages" || got.method != http.MethodPost {
 			t.Errorf("upstream request = %s %s, want POST /v1/messages", got.method, got.path)
+		}
+		if got := got.header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("upstream Content-Type = %q, want application/json default", got)
+		}
+	})
+
+	t.Run("preserves explicit content type", func(t *testing.T) {
+		t.Parallel()
+
+		captured := make(chan capturedRequest, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			captured <- capturedRequest{method: r.Method, path: r.URL.Path, header: r.Header.Clone()}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		store := &fakeSecretStore{secret: []byte("oc-secret")}
+		p := newTestProvider(t, srv.URL, srv.Client(), store)
+		header := http.Header{}
+		header.Set("Content-Type", "application/json; charset=utf-8")
+		resp, err := p.Messages(t.Context(), llmdomain.AttemptRequest{Header: header, Body: []byte(`{}`)})
+		if err != nil {
+			t.Fatalf("Messages() error = %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		got := <-captured
+		if value := got.header.Get("Content-Type"); value != "application/json; charset=utf-8" {
+			t.Errorf("upstream Content-Type = %q, want preserved client value", value)
 		}
 	})
 
@@ -785,6 +817,36 @@ func TestDefaultRunCommand(t *testing.T) {
 		})
 	}
 
+	t.Run("grandchild holding stdout does not block past WaitDelay", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+		t.Setenv("OPENCODEGO_HELPER_MODE", "grandchild")
+		t.Setenv("OPENCODEGO_GRANDCHILD_PIDFILE", pidFile)
+
+		stdout := cappedBuffer{limit: maxCommandOutputBytes}
+		start := time.Now()
+		err := runCredentialCommand(t.Context(), helper, &stdout, 50*time.Millisecond)
+		elapsed := time.Since(start)
+		if !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("runCredentialCommand() error = %v, want exec.ErrWaitDelay", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("elapsed = %v, want bounded by WaitDelay", elapsed)
+		}
+		pidBytes, readErr := os.ReadFile(pidFile)
+		if readErr != nil {
+			t.Fatalf("read grandchild pid file: %v", readErr)
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if convErr != nil {
+			t.Fatalf("parse grandchild pid: %v", convErr)
+		}
+		t.Cleanup(func() {
+			if proc, findErr := os.FindProcess(pid); findErr == nil {
+				_ = proc.Kill()
+			}
+		})
+	})
+
 	t.Run("direct validation errors", func(t *testing.T) {
 		if _, err := defaultRunCommand(t.Context(), nil); err == nil {
 			t.Error("defaultRunCommand(nil) error = nil, want error")
@@ -796,6 +858,9 @@ func TestDefaultRunCommand(t *testing.T) {
 		cancel()
 		if _, err := defaultRunCommand(ctx, helper); err == nil {
 			t.Error("defaultRunCommand canceled context error = nil, want error")
+		}
+		if commandWaitDelay != 5*time.Second {
+			t.Errorf("commandWaitDelay = %v, want 5s", commandWaitDelay)
 		}
 	})
 }
@@ -817,6 +882,21 @@ func TestCredentialCommandHelperProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString(strings.Repeat("z", maxCommandOutputBytes+16))
 		os.Exit(0)
 	case "empty":
+		os.Exit(0)
+	case "grandchild":
+		child := exec.Command(os.Args[0], "-test.run=^TestCredentialCommandHelperProcess$")
+		child.Env = append(os.Environ(), "OPENCODEGO_HELPER_MODE=holdstdout")
+		child.Stdout = os.Stdout
+		if err := child.Start(); err != nil {
+			os.Exit(4)
+		}
+		pidFile := os.Getenv("OPENCODEGO_GRANDCHILD_PIDFILE")
+		if pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		}
+		os.Exit(0)
+	case "holdstdout":
+		<-time.After(30 * time.Second)
 		os.Exit(0)
 	}
 	os.Exit(0)

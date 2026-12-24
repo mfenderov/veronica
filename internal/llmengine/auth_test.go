@@ -225,6 +225,64 @@ func TestLoopbackNoTokenUsesPathOrDefaultZone(t *testing.T) {
 	}
 }
 
+func TestLoopbackWithGatewayTokenAllowsPathAndDefaultZone(t *testing.T) {
+	t.Parallel()
+
+	store := newFakeZoneTokenStore()
+	h, personal := newTwoZoneHarness(t, store, func(cfg *Config) {
+		cfg.Loopback = true
+		cfg.GatewayToken = "gw-secret"
+	})
+	tests := []struct {
+		name    string
+		headers map[string]string
+		path    string
+		body    string
+		want    llmdomain.Zone
+	}{
+		{
+			name: "no token path zone",
+			path: "/z/work/v1/messages",
+			body: `{"model":"hf/Smart"}`,
+			want: "work",
+		},
+		{
+			name: "no token default zone",
+			path: "/v1/messages",
+			body: `{"model":"hf/Smart"}`,
+			want: "work",
+		},
+		{
+			name:    "gateway bearer personal zone",
+			headers: map[string]string{"Authorization": "Bearer gw-secret"},
+			path:    "/z/personal/v1/messages",
+			body:    `{"model":"other/Smart"}`,
+			want:    "personal",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := doRequest(h.handler, http.MethodPost, tc.path, tc.body, tc.headers)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body %s)", recorder.Code, recorder.Body.String())
+			}
+			provider := h.provider
+			if tc.want == "personal" {
+				provider = personal
+			}
+			if call := provider.lastCall(t); call.Zone != tc.want {
+				t.Errorf("attempt Zone = %q, want %q", call.Zone, tc.want)
+			}
+		})
+	}
+	if h.provider.callCount() != 2 || personal.callCount() != 1 {
+		t.Errorf("provider calls = work:%d personal:%d, want 2/1", h.provider.callCount(), personal.callCount())
+	}
+	if store.lookupCount() != 1 {
+		t.Errorf("zone token lookups = %d, want 1", store.lookupCount())
+	}
+}
+
 func TestNonLoopbackNoTokenReturns401(t *testing.T) {
 	t.Parallel()
 
