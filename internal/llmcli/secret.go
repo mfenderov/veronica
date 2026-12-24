@@ -2,6 +2,7 @@ package llmcli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,9 +12,12 @@ import (
 
 	"github.com/mfenderov/veronica/internal/llmdomain"
 	"github.com/mfenderov/veronica/internal/llmstore"
+	"github.com/mfenderov/veronica/internal/secret"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
+
+const keystoreProbeKey = "kek"
 
 func newSecretCmd(opts *globalOptions) *cobra.Command {
 	cmd := &cobra.Command{
@@ -188,6 +192,9 @@ func runSecretResetDB(cmd *cobra.Command, opts globalOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := preflightKeyStore(cmd.Context(), opts, ks); err != nil {
+		return err
+	}
 	if err := backupDatabase(paths.DB); err != nil {
 		return err
 	}
@@ -199,6 +206,30 @@ func runSecretResetDB(cmd *cobra.Command, opts globalOptions) error {
 		return fmt.Errorf("create fresh database %s: %w", paths.DB, err)
 	}
 	return closeStore(store)
+}
+
+func preflightKeyStore(ctx context.Context, opts globalOptions, ks secret.KeyStore) error {
+	if usesKeyFile(opts) {
+		key, err := secret.ReadKeyFile(opts.keyFile)
+		if err != nil {
+			return fmt.Errorf("preflight keystore: %w", err)
+		}
+		clear(key)
+		return nil
+	}
+	key, err := ks.Get(ctx, keystoreProbeKey)
+	if err == nil {
+		clear(key)
+		return nil
+	}
+	if errors.Is(err, secret.ErrKeyNotFound) {
+		return nil
+	}
+	return fmt.Errorf("preflight keystore: %w", err)
+}
+
+func usesKeyFile(opts globalOptions) bool {
+	return opts.keyFile != "" || secret.Backend(opts.keystore) == secret.BackendKeyFile
 }
 
 func backupDatabase(dbPath string) error {

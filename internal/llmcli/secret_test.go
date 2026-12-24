@@ -2,11 +2,13 @@ package llmcli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mfenderov/veronica/internal/llmstore"
 	"github.com/mfenderov/veronica/internal/secret"
@@ -212,6 +214,208 @@ func TestSecretResetDBOnFreshDirectory(t *testing.T) {
 	if info, err := os.Stat(paths.DB); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("fresh db stat = %v, %v", info, err)
 	}
+}
+
+type fileSnapshot struct {
+	content []byte
+	mode    os.FileMode
+	modTime time.Time
+}
+
+func snapshotFile(t *testing.T, path string) fileSnapshot {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return fileSnapshot{content: content, mode: info.Mode().Perm(), modTime: info.ModTime()}
+}
+
+func setupResetDBFixture(t *testing.T, dir string) map[string]fileSnapshot {
+	t.Helper()
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modTime := time.Unix(1_700_000_000, 0).UTC()
+	files := map[string]string{
+		paths.DB:              "corrupt-db",
+		paths.DB + "-wal":     "wal-data",
+		paths.DB + "-shm":     "shm-data",
+		paths.DB + "-journal": "journal-data",
+		paths.DB + ".bak":     "old-backup",
+	}
+	snapshots := make(map[string]fileSnapshot, len(files))
+	for path, content := range files {
+		mode := os.FileMode(0o600)
+		if strings.HasSuffix(path, ".bak") {
+			mode = 0o640
+		}
+		if err := os.WriteFile(path, []byte(content), mode); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatalf("chmod %s: %v", path, err)
+		}
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatalf("chtimes %s: %v", path, err)
+		}
+		snapshots[path] = snapshotFile(t, path)
+	}
+	return snapshots
+}
+
+func TestSecretResetDBPreflightLeavesFilesUntouched(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		setupKey func(t *testing.T) string
+	}{
+		{
+			name: "missing key file",
+			setupKey: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "missing.bin")
+			},
+		},
+		{
+			name: "wrong length key file",
+			setupKey: func(t *testing.T) string {
+				path := filepath.Join(t.TempDir(), "short.bin")
+				if err := os.WriteFile(path, make([]byte, 16), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			},
+		},
+		{
+			name: "loose mode key file",
+			setupKey: func(t *testing.T) string {
+				path := filepath.Join(t.TempDir(), "loose.bin")
+				if err := os.WriteFile(path, make([]byte, 32), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			before := setupResetDBFixture(t, dir)
+			keyPath := tt.setupKey(t)
+			out, err := executeCLI(t, "", "secret", "reset-db", "--confirm-delete",
+				"--config-dir", dir, "--keystore", "key-file", "--key-file", keyPath)
+			if err == nil {
+				t.Fatalf("reset-db with invalid keystore succeeded: %q", out)
+			}
+			if strings.Contains(out, "database reset") {
+				t.Fatalf("reset-db printed success output: %q", out)
+			}
+			for path, want := range before {
+				got := snapshotFile(t, path)
+				if !bytes.Equal(got.content, want.content) {
+					t.Fatalf("%s content = %q, want %q", path, got.content, want.content)
+				}
+				if got.mode != want.mode {
+					t.Fatalf("%s mode = %o, want %o", path, got.mode, want.mode)
+				}
+				if !got.modTime.Equal(want.modTime) {
+					t.Fatalf("%s mtime = %v, want %v", path, got.modTime, want.modTime)
+				}
+			}
+			assertNoBackupTemps(t, dir)
+		})
+	}
+}
+
+type stubKeyStore struct {
+	getCalled bool
+	getErr    error
+	getValue  []byte
+}
+
+func (s *stubKeyStore) Get(_ context.Context, _ string) ([]byte, error) {
+	s.getCalled = true
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return bytes.Clone(s.getValue), nil
+}
+
+func (s *stubKeyStore) Set(context.Context, string, []byte) error { return nil }
+
+func (s *stubKeyStore) Delete(context.Context, string) error { return nil }
+
+func TestPreflightKeyStore(t *testing.T) {
+	t.Parallel()
+	t.Run("key not found is fresh keystore", func(t *testing.T) {
+		t.Parallel()
+		ks := &stubKeyStore{getErr: secret.ErrKeyNotFound}
+		if err := preflightKeyStore(t.Context(), globalOptions{}, ks); err != nil {
+			t.Fatalf("preflightKeyStore = %v, want nil", err)
+		}
+		if !ks.getCalled {
+			t.Fatal("keystore probe not attempted")
+		}
+	})
+	t.Run("existing key succeeds", func(t *testing.T) {
+		t.Parallel()
+		ks := &stubKeyStore{getValue: []byte("kek-bytes")}
+		if err := preflightKeyStore(t.Context(), globalOptions{}, ks); err != nil {
+			t.Fatalf("preflightKeyStore = %v, want nil", err)
+		}
+	})
+	t.Run("unavailable keystore errors", func(t *testing.T) {
+		t.Parallel()
+		ks := &stubKeyStore{getErr: errors.New("keystore locked")}
+		if err := preflightKeyStore(t.Context(), globalOptions{}, ks); err == nil {
+			t.Fatal("preflightKeyStore should fail for unavailable keystore")
+		}
+	})
+	t.Run("key file validation does not probe keystore", func(t *testing.T) {
+		t.Parallel()
+		ks := &stubKeyStore{getErr: errors.New("should not be called")}
+		missing := filepath.Join(t.TempDir(), "missing.bin")
+		opts := globalOptions{keystore: string(secret.BackendKeyFile), keyFile: missing}
+		if err := preflightKeyStore(t.Context(), opts, ks); err == nil {
+			t.Fatal("preflightKeyStore should fail for missing key file")
+		}
+		if ks.getCalled {
+			t.Fatal("key file preflight should not probe OS keystore")
+		}
+	})
+	t.Run("key-file backend without path fails", func(t *testing.T) {
+		t.Parallel()
+		ks := &stubKeyStore{getErr: errors.New("should not be called")}
+		opts := globalOptions{keystore: string(secret.BackendKeyFile)}
+		if err := preflightKeyStore(t.Context(), opts, ks); err == nil {
+			t.Fatal("preflightKeyStore should fail for key-file backend without path")
+		}
+		if ks.getCalled {
+			t.Fatal("key file preflight should not probe OS keystore")
+		}
+	})
+	t.Run("valid key file preflight succeeds", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		keyPath := writeTestKeyFile(t, dir)
+		ks := &stubKeyStore{getErr: errors.New("should not be called")}
+		opts := globalOptions{keyFile: keyPath}
+		if err := preflightKeyStore(t.Context(), opts, ks); err != nil {
+			t.Fatalf("preflightKeyStore = %v, want nil", err)
+		}
+		if ks.getCalled {
+			t.Fatal("key file preflight should not probe OS keystore")
+		}
+	})
 }
 
 func TestSecretListEmpty(t *testing.T) {
