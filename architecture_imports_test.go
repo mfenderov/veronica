@@ -20,8 +20,6 @@ var externalImportRules = map[string][]string{
 		"github.com/mfenderov/veronica/internal/llmmeta",
 		"github.com/mfenderov/veronica/internal/mcpapp",
 		"github.com/mfenderov/veronica/e2e",
-		// Temporary until Task 6 moves cmd/veronica tests into internal/mcpapp.
-		"github.com/mfenderov/veronica/cmd/veronica",
 	},
 }
 

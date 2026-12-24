@@ -1,4 +1,4 @@
-package main
+package mcpapp
 
 import (
 	"bytes"
@@ -161,7 +161,7 @@ func TestRunUpgradeErrors(t *testing.T) {
 
 func TestUpgradeCmdHasConfigFlag(t *testing.T) {
 	t.Parallel()
-	cmd := newUpgradeCmd()
+	cmd := NewUpgradeCmd()
 	if cmd.Flag("config") == nil {
 		t.Fatal("expected --config flag on upgrade command")
 	}

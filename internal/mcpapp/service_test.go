@@ -1,4 +1,4 @@
-package main
+package mcpapp
 
 import (
 	"bytes"
@@ -12,7 +12,7 @@ import (
 func TestNewInstallServiceCmd_Registered(t *testing.T) {
 	t.Parallel()
 
-	rootCmd := newRootCmd()
+	rootCmd := NewRootCmd("0.1.0")
 	var found bool
 	for _, c := range rootCmd.Commands() {
 		if c.Name() == "install-service" {

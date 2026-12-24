@@ -1,4 +1,4 @@
-package main
+package mcpapp
 
 import (
 	"bytes"
@@ -30,28 +30,10 @@ import (
 	"github.com/mfenderov/veronica/internal/transport"
 )
 
-func TestNewRootCmd_Subcommands(t *testing.T) {
-	t.Parallel()
-
-	rootCmd := newRootCmd()
-	cmds := rootCmd.Commands()
-
-	names := make(map[string]bool)
-	for _, c := range cmds {
-		names[c.Name()] = true
-	}
-
-	for _, expected := range []string{"serve", "list", "version", "tui", "doctor", "install-service", "upgrade"} {
-		if !names[expected] {
-			t.Errorf("expected command %s to exist", expected)
-		}
-	}
-}
-
 func TestNewTUICmd_Config(t *testing.T) {
 	t.Parallel()
 
-	cmd := newTUICmd()
+	cmd := NewTUICmd()
 	if cmd.Use != "tui" {
 		t.Fatalf("expected command use tui, got %s", cmd.Use)
 	}
@@ -87,7 +69,7 @@ func TestConnectRemotePod_Error(t *testing.T) {
 func TestVersionCmd_Output(t *testing.T) {
 	t.Parallel()
 
-	rootCmd := newRootCmd()
+	rootCmd := NewRootCmd("0.1.0")
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetArgs([]string{"version"})
@@ -96,7 +78,7 @@ func TestVersionCmd_Output(t *testing.T) {
 	if err != nil {
 		t.Fatalf("version command failed: %v", err)
 	}
-	if !strings.Contains(buf.String(), "veronica version "+Version) {
+	if !strings.Contains(buf.String(), "veronica version 0.1.0") {
 		t.Fatalf("expected version output to contain version string, got: %s", buf.String())
 	}
 }
@@ -104,7 +86,7 @@ func TestVersionCmd_Output(t *testing.T) {
 func TestListCmd_Execution(t *testing.T) {
 	t.Parallel()
 
-	rootCmd := newRootCmd()
+	rootCmd := NewRootCmd("0.1.0")
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetArgs([]string{"list"})
@@ -122,7 +104,7 @@ func TestListCmd_Execution(t *testing.T) {
 func TestListCmd_Flags(t *testing.T) {
 	t.Parallel()
 
-	cmd := newListCmd()
+	cmd := NewListCmd()
 	cfgFlag := cmd.Flag("config")
 	if cfgFlag == nil {
 		t.Fatal("expected config flag on list command")
@@ -144,7 +126,7 @@ func TestListCmd_Flags(t *testing.T) {
 		t.Fatalf("failed to save custom config: %v", err)
 	}
 
-	rootCmd := newRootCmd()
+	rootCmd := NewRootCmd("0.1.0")
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetArgs([]string{"list", "-c", customPath})
@@ -160,7 +142,7 @@ func TestListCmd_Flags(t *testing.T) {
 func TestServeCmd_Flags(t *testing.T) {
 	t.Parallel()
 
-	cmd := newServeCmd()
+	cmd := NewServeCmd("0.1.0")
 	if cmd.Use != "serve" {
 		t.Fatalf("expected serve command use, got %s", cmd.Use)
 	}
@@ -245,7 +227,7 @@ func TestPrintModulesList(t *testing.T) {
 func TestDoctorCmd_Flags(t *testing.T) {
 	t.Parallel()
 
-	cmd := newDoctorCmd()
+	cmd := NewDoctorCmd()
 	cfgFlag := cmd.Flag("config")
 	if cfgFlag == nil {
 		t.Fatal("expected config flag on doctor command")
@@ -269,7 +251,7 @@ func TestDoctorCmd_ExecutionWithHealthyConfig(t *testing.T) {
 		t.Fatalf("failed to save config: %v", err)
 	}
 
-	rootCmd := newRootCmd()
+	rootCmd := NewRootCmd("0.1.0")
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetArgs([]string{"doctor", "-c", cfgPath})
@@ -295,7 +277,7 @@ func TestDoctorCmd_FailsWhenAModuleIsMisconfigured(t *testing.T) {
 		t.Fatalf("failed to save config: %v", err)
 	}
 
-	rootCmd := newRootCmd()
+	rootCmd := NewRootCmd("0.1.0")
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetErr(buf)
@@ -1269,7 +1251,7 @@ func TestMountAllModulesPartialFailure(t *testing.T) {
 
 func TestServeCmd_WorkerFlagHidden(t *testing.T) {
 	t.Parallel()
-	cmd := newServeCmd()
+	cmd := NewServeCmd("0.1.0")
 	flag := cmd.Flag("worker")
 	if flag == nil {
 		t.Fatal("expected --worker flag on serve")

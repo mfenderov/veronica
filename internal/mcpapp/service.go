@@ -1,4 +1,4 @@
-package main
+package mcpapp
 
 import (
 	"fmt"
@@ -19,7 +19,8 @@ const serviceLabel = "com.mfenderov.veronica"
 // serviceUnitName is the systemd unit name for the Veronica background service.
 const serviceUnitName = "veronica.service"
 
-func newInstallServiceCmd() *cobra.Command {
+// NewInstallServiceCmd builds the "install-service" command for systemd/launchd setup.
+func NewInstallServiceCmd() *cobra.Command {
 	var cfgPath string
 	var uninstall bool
 	var dryRun bool

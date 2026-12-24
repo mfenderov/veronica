@@ -1,4 +1,4 @@
-package main
+package mcpapp
 
 import (
 	"fmt"
@@ -12,7 +12,8 @@ import (
 
 const upgradeMigrationHint = "no running supervisor found; if you upgraded from an older single-process version, restart the service once to migrate"
 
-func newUpgradeCmd() *cobra.Command {
+// NewUpgradeCmd builds the "upgrade" command that signals a running supervisor.
+func NewUpgradeCmd() *cobra.Command {
 	var cfgPath string
 	cmd := &cobra.Command{
 		Use:   "upgrade",

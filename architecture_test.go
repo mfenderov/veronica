@@ -34,6 +34,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("supervisor", "internal/supervisor").
 			MayOnlyImport("internal/httpkit"),
 
+		// MCP gateway wiring shared by cmd/veronica and cmd/veronica-mcp
+		goarch.Layer("mcpapp", "internal/mcpapp").
+			MayOnlyImport("internal/auth", "internal/client", "internal/config", "internal/domain", "internal/httpkit", "internal/meta", "internal/registry", "internal/supervisor", "internal/transport", "internal/tui"),
+
 		// Transports connect downstream and upstream MCPs
 		goarch.Layer("transport", "internal/transport").
 			MayOnlyImport("internal/domain", "internal/registry", "internal/auth", "internal/httpkit"),
