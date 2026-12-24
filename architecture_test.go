@@ -78,6 +78,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("opencodego", "internal/llmprovider/opencodego").
 			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
 
+		// GitHub Copilot Claude-native provider adapter
+		goarch.Layer("githubcopilot", "internal/llmprovider/githubcopilot").
+			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
+
 		// LLM gateway routing, streaming, request logs, and health
 		goarch.Layer("llmengine", "internal/llmengine").
 			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
