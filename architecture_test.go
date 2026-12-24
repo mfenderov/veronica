@@ -69,5 +69,9 @@ func TestArchitecture(t *testing.T) {
 		// Encrypted SQLite state store for the Veronica LLM gateway
 		goarch.Layer("llmstore", "internal/llmstore").
 			MayOnlyImport("internal/envclean", "internal/llmdomain", "internal/secret"),
+
+		// CLI wiring for the standalone veronica-llm binary
+		goarch.Layer("llmcli", "internal/llmcli").
+			MayOnlyImport("internal/llmdomain", "internal/llmstore", "internal/secret"),
 	)
 }
