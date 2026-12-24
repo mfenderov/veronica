@@ -119,8 +119,12 @@ func TestDecodeBaseURLValidation(t *testing.T) {
 		wantErr string
 	}{
 		{"https", "https://example.com", ""},
-		{"https uppercase host port path query", "https://EXAMPLE.COM:8443/v1/messages?x=1", ""},
+		{"https uppercase host port path", "https://EXAMPLE.COM:8443/v1/messages", ""},
 		{"https uppercase scheme", "HTTPS://example.com", ""},
+		{"query", "https://example.com/v1/messages?x=1", "must not include a query or fragment"},
+		{"fragment", "https://example.com/v1/messages#frag", "must not include a query or fragment"},
+		{"empty query", "https://example.com?", "must not include a query or fragment"},
+		{"empty fragment", "https://example.com#", "must not include a query or fragment"},
 		{"http localhost", "http://localhost:8080", ""},
 		{"http localhost uppercase", "http://LOCALHOST:8080", ""},
 		{"http ipv4 loopback", "http://127.0.0.1:8080", ""},
@@ -160,6 +164,8 @@ func TestDecodeBaseURLValidationDoesNotEchoCredentials(t *testing.T) {
 	}{
 		{"userinfo", "https://user:supersecret@example.com"},
 		{"malformed userinfo", "https://user:supersecret@exa mple.com"},
+		{"query", "https://example.com/?token=supersecret"},
+		{"fragment", "https://example.com/#supersecret"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ const (
 	idleConnTimeout       = 90 * time.Second
 	maxIdleConns          = 100
 	maxIdleConnsPerHost   = 16
+	pruneInterval         = time.Hour
 )
 
 type serveRuntime struct {
@@ -167,16 +169,63 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 	if err != nil {
 		return nil, fmt.Errorf("build engine: %w", err)
 	}
+	stopPrune := startPruneLoop(ctx, store)
 	return &serveRuntime{
 		Handler: wrapServeHandler(engine.Handler(), loopback, token),
-		Close:   store.Close,
-		Addr:    cfg.Server.Addr,
+		Close: func() error {
+			stopPrune()
+			return store.Close()
+		},
+		Addr: cfg.Server.Addr,
 	}, nil
 }
 
 func pruneRequestLogs(ctx context.Context, store *llmstore.Store) {
-	if _, err := store.PruneRequestLogsByAge(ctx); err != nil {
+	if err := pruneStore(ctx, store); err != nil {
 		slog.Error("prune request logs failed", "error", err)
+	}
+}
+
+func pruneStore(ctx context.Context, store *llmstore.Store) error {
+	_, err := store.PruneRequestLogsByAge(ctx)
+	return err
+}
+
+func runPruneLoop(ctx context.Context, ticks <-chan time.Time, prune func(context.Context) error) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticks:
+			if err := prune(ctx); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func startPruneLoop(ctx context.Context, store *llmstore.Store) func() {
+	loopCtx, cancel := context.WithCancel(ctx)
+	ticker := time.NewTicker(pruneInterval)
+	done := make(chan struct{})
+	go func() {
+		defer ticker.Stop()
+		defer close(done)
+		if err := runPruneLoop(loopCtx, ticker.C, func(ctx context.Context) error {
+			if err := pruneStore(ctx, store); err != nil {
+				slog.Error("prune request logs failed", "error", err)
+			}
+			return nil
+		}); err != nil {
+			slog.Error("prune request logs loop failed", "error", err)
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
 	}
 }
 

@@ -27,6 +27,8 @@ const (
 	pathCountTokens           = "/v1/messages/count_tokens"
 )
 
+var errUpstreamResponseTooLarge = errors.New("upstream response too large")
+
 // Config configures an Engine.
 type Config struct {
 	Version      string
@@ -206,22 +208,42 @@ func responseBody(resp *llmdomain.UpstreamResponse) io.ReadCloser {
 }
 
 func (e *Engine) handleTransportFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, started time.Time) {
-	durationMs := e.now().Sub(started).Milliseconds()
-	entry := e.newLogEntry(req, started, durationMs)
 	if r.Context().Err() != nil {
-		entry.StatusCode = statusClientClosed
-		entry.FailureClass = llmdomain.FailureClientCanceled
-		entry.InputUnreported = true
-		entry.OutputUnreported = true
-		e.logAttempt(r.Context(), entry)
+		e.logUnreportedFailure(r.Context(), req, started, statusClientClosed, llmdomain.FailureClientCanceled)
 		return
 	}
-	entry.StatusCode = http.StatusBadGateway
-	entry.FailureClass = llmdomain.FailureTransient
+	e.logUnreportedFailure(r.Context(), req, started, http.StatusBadGateway, llmdomain.FailureTransient)
+	writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream request failed")
+}
+
+func (e *Engine) logUnreportedFailure(ctx context.Context, req *preparedRequest, started time.Time, status int, class llmdomain.FailureClass) {
+	durationMs := e.now().Sub(started).Milliseconds()
+	entry := e.newLogEntry(req, started, durationMs)
+	entry.StatusCode = status
+	entry.FailureClass = class
 	entry.InputUnreported = true
 	entry.OutputUnreported = true
-	e.logAttempt(r.Context(), entry)
-	writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream request failed")
+	e.logAttempt(ctx, entry)
+}
+
+func (e *Engine) writeBoundedReadFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, err error, started time.Time) {
+	if errors.Is(err, errUpstreamResponseTooLarge) {
+		e.logUnreportedFailure(r.Context(), req, started, http.StatusBadGateway, llmdomain.FailureTransient)
+		writeAnthropicError(w, http.StatusBadGateway, errorTypeAPI, "upstream response too large")
+		return
+	}
+	e.handleTransportFailure(w, r, req, started)
+}
+
+func readBoundedBody(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errUpstreamResponseTooLarge
+	}
+	return data, nil
 }
 
 func (e *Engine) newLogEntry(req *preparedRequest, started time.Time, durationMs int64) llmdomain.RequestLog {
@@ -244,7 +266,11 @@ func (e *Engine) logAttempt(ctx context.Context, entry llmdomain.RequestLog) {
 }
 
 func (e *Engine) writeUpstreamFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, resp *llmdomain.UpstreamResponse, body io.ReadCloser, started time.Time) {
-	responseBodyBytes, _ := io.ReadAll(body)
+	responseBodyBytes, err := readBoundedBody(body, e.maxBodyBytes)
+	if err != nil {
+		e.writeBoundedReadFailure(w, r, req, err, started)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
@@ -310,9 +336,9 @@ func (e *Engine) streamResponse(w http.ResponseWriter, r *http.Request, req *pre
 }
 
 func (e *Engine) writeBufferedResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, body io.ReadCloser, started time.Time) {
-	responseBodyBytes, err := io.ReadAll(body)
+	responseBodyBytes, err := readBoundedBody(body, e.maxBodyBytes)
 	if err != nil {
-		e.handleTransportFailure(w, r, req, started)
+		e.writeBoundedReadFailure(w, r, req, err, started)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

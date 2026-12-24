@@ -25,6 +25,9 @@ const Dialect = "anthropiccompat"
 const (
 	maxErrorBodyBytes            = 1 << 20
 	maxCountTokensErrorBodyBytes = 4 << 10
+	maxModelsBodyBytes           = 4 << 20
+	maxCountTokensBodyBytes      = 1 << 20
+	maxRetryAfter                = 24 * time.Hour
 )
 
 var requestHeaderAllowlist = []string{
@@ -136,6 +139,9 @@ func validateBaseURL(raw string) error {
 	if u.User != nil {
 		return errors.New("base_url must not include credentials")
 	}
+	if hasQueryOrFragment(u, raw) {
+		return errors.New("base_url must not include a query or fragment")
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
 		return fmt.Errorf("base_url scheme %q is not supported (supported: https, or http for loopback hosts)", scheme)
@@ -148,6 +154,10 @@ func validateBaseURL(raw string) error {
 		return fmt.Errorf("base_url scheme %q requires https except for loopback hosts", scheme)
 	}
 	return nil
+}
+
+func hasQueryOrFragment(u *url.URL, raw string) bool {
+	return u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#")
 }
 
 func isLoopbackHost(host string) bool {
@@ -170,7 +180,10 @@ func (p *Provider) Zone() llmdomain.Zone { return p.zone }
 func (p *Provider) Messages(ctx context.Context, req llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
 	authValue, err := p.authValue(ctx)
 	if err != nil {
-		return missingCredentialResponse(p.id), nil
+		if errors.Is(err, llmdomain.ErrSecretNotFound) {
+			return missingCredentialResponse(p.id), nil
+		}
+		return nil, fmt.Errorf("anthropiccompat: load credential for provider %s: %w", p.id, err)
 	}
 	outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+req.Path, bytes.NewReader(req.Body))
 	if err != nil {
@@ -188,7 +201,7 @@ func (p *Provider) Messages(ctx context.Context, req llmdomain.AttemptRequest) (
 func (p *Provider) authValue(ctx context.Context) (string, error) {
 	secret, err := p.secretStore.GetSecret(ctx, p.id, p.secretKey)
 	if err != nil {
-		return "", fmt.Errorf("anthropiccompat: get credential for provider %s: %w", p.id, err)
+		return "", err
 	}
 	value := "Bearer " + string(secret)
 	clear(secret)
@@ -284,19 +297,41 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(value); err == nil {
-		if seconds <= 0 {
-			return 0
-		}
-		return time.Duration(seconds) * time.Second
+	if seconds, ok := parseRetryAfterSeconds(value); ok {
+		return seconds
 	}
 	deadline, err := http.ParseTime(value)
 	if err != nil {
 		return 0
 	}
-	delay := deadline.Sub(now)
+	return clampRetryAfter(deadline.Sub(now))
+}
+
+func parseRetryAfterSeconds(value string) (time.Duration, bool) {
+	seconds, err := strconv.ParseUint(value, 10, 64)
+	if err == nil {
+		return cappedRetryAfterSeconds(seconds), true
+	}
+	if errors.Is(err, strconv.ErrRange) {
+		return maxRetryAfter, true
+	}
+	return 0, false
+}
+
+func cappedRetryAfterSeconds(seconds uint64) time.Duration {
+	maxSeconds := uint64(maxRetryAfter / time.Second)
+	if seconds > maxSeconds {
+		return maxRetryAfter
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func clampRetryAfter(delay time.Duration) time.Duration {
 	if delay < 0 {
 		return 0
+	}
+	if delay > maxRetryAfter {
+		return maxRetryAfter
 	}
 	return delay
 }
@@ -312,7 +347,7 @@ type modelsPayload struct {
 func (p *Provider) ListModels(ctx context.Context) ([]llmdomain.ModelInfo, error) {
 	authValue, err := p.authValue(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("anthropiccompat: load credential for provider %s: %w", p.id, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/v1/models", http.NoBody)
 	if err != nil {
@@ -327,7 +362,22 @@ func (p *Provider) ListModels(ctx context.Context) ([]llmdomain.ModelInfo, error
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("anthropiccompat: list models for provider %s: upstream status %d", p.id, resp.StatusCode)
 	}
-	return decodeModels(resp.Body)
+	body, err := readLimitedBody(resp.Body, maxModelsBodyBytes, resp.StatusCode)
+	if err != nil {
+		return nil, fmt.Errorf("anthropiccompat: list models for provider %s: %w", p.id, err)
+	}
+	return decodeModels(bytes.NewReader(body))
+}
+
+func readLimitedBody(body io.Reader, limit int64, status int) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read upstream response body: %w", err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("upstream status %d response body exceeds limit of %d bytes", status, limit)
+	}
+	return data, nil
 }
 
 func decodeModels(body io.Reader) ([]llmdomain.ModelInfo, error) {
@@ -350,7 +400,7 @@ func decodeModels(body io.Reader) ([]llmdomain.ModelInfo, error) {
 func (p *Provider) CountTokens(ctx context.Context, body []byte) ([]byte, error) {
 	authValue, err := p.authValue(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("anthropiccompat: load credential for provider %s: %w", p.id, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/messages/count_tokens", bytes.NewReader(body))
 	if err != nil {
@@ -366,11 +416,15 @@ func (p *Provider) CountTokens(ctx context.Context, body []byte) ([]byte, error)
 	if resp.StatusCode != http.StatusOK {
 		return nil, countTokensStatusError(p.id, resp)
 	}
-	return io.ReadAll(resp.Body)
+	result, err := readLimitedBody(resp.Body, maxCountTokensBodyBytes, resp.StatusCode)
+	if err != nil {
+		return nil, fmt.Errorf("anthropiccompat: count tokens for provider %s: %w", p.id, err)
+	}
+	return result, nil
 }
 
 func countTokensStatusError(providerID string, resp *http.Response) error {
-	limited, _ := io.ReadAll(io.LimitReader(resp.Body, maxCountTokensErrorBodyBytes))
-	return fmt.Errorf("anthropiccompat: count tokens for provider %s: upstream status %d: %s",
-		providerID, resp.StatusCode, strings.TrimSpace(string(limited)))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCountTokensErrorBodyBytes))
+	return fmt.Errorf("anthropiccompat: count tokens for provider %s: upstream status %d",
+		providerID, resp.StatusCode)
 }

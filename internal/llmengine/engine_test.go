@@ -1098,6 +1098,71 @@ func TestMessagesNonStreamingReadErrorReturns502(t *testing.T) {
 	assertLogUsage(t, entry, usageStats{})
 }
 
+type endlessBody struct {
+	closed bool
+}
+
+func (b *endlessBody) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'a'
+	}
+	return len(p), nil
+}
+
+func (b *endlessBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestMessagesNonStreamingResponseTooLargeReturns502(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, func(cfg *Config) { cfg.MaxBodyBytes = 64 })
+	body := &endlessBody{}
+	h.provider.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+		return &llmdomain.UpstreamResponse{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       body,
+		}, nil
+	}
+	recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"hf/Smart"}`)
+	assertAnthropicError(t, recorder, http.StatusBadGateway, "api_error", "upstream response too large")
+	if !body.closed {
+		t.Fatal("upstream response body was not closed")
+	}
+	entry := h.logs.onlyEntry(t)
+	if entry.StatusCode != http.StatusBadGateway || entry.FailureClass != llmdomain.FailureTransient {
+		t.Errorf("log status/class = %d %q, want 502 transient", entry.StatusCode, entry.FailureClass)
+	}
+	assertLogUsage(t, entry, usageStats{})
+}
+
+func TestMessagesUpstreamFailureBodyTooLargeReturns502(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, func(cfg *Config) { cfg.MaxBodyBytes = 64 })
+	body := &endlessBody{}
+	h.provider.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+		return &llmdomain.UpstreamResponse{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       body,
+			Failure:    &llmdomain.FailureInfo{Class: llmdomain.FailureRateLimit},
+		}, nil
+	}
+	recorder := postMessages(h.handler, "/z/work/v1/messages", `{"model":"hf/Smart"}`)
+	assertAnthropicError(t, recorder, http.StatusBadGateway, "api_error", "upstream response too large")
+	if !body.closed {
+		t.Fatal("upstream response body was not closed")
+	}
+	entry := h.logs.onlyEntry(t)
+	if entry.StatusCode != http.StatusBadGateway || entry.FailureClass != llmdomain.FailureTransient {
+		t.Errorf("log status/class = %d %q, want 502 transient", entry.StatusCode, entry.FailureClass)
+	}
+	assertLogUsage(t, entry, usageStats{})
+}
+
 func TestMessagesStreamingReadErrorLogsPartial(t *testing.T) {
 	t.Parallel()
 

@@ -638,6 +638,53 @@ func TestServeListenerShutsDownOnCancel(t *testing.T) {
 	}
 }
 
+func TestRunPruneLoopPrunesOnTickAndStops(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	ticks := make(chan time.Time)
+	pruned := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runPruneLoop(ctx, ticks, func(context.Context) error {
+			pruned <- struct{}{}
+			return nil
+		})
+	}()
+
+	ticks <- time.Now()
+	select {
+	case <-pruned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prune was not called on tick")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runPruneLoop = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runPruneLoop did not stop after context cancellation")
+	}
+}
+
+func TestServeRuntimeCloseStopsPruneLoopIdempotently(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeLLMConfig(t, dir, minimalLLMConfig("127.0.0.1:0", "https://example.com"))
+	rt, err := buildServeRuntime(t.Context(), globalOptions{configDir: dir}, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
 func TestServeListenerReturnsServeError(t *testing.T) {
 	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

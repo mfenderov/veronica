@@ -3,6 +3,7 @@ package anthropiccompat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,8 +25,11 @@ type fakeSecretStore struct {
 
 func (f *fakeSecretStore) PutSecret(context.Context, string, string, []byte) error { return nil }
 
-func (f *fakeSecretStore) GetSecret(context.Context, string, string) ([]byte, error) {
+func (f *fakeSecretStore) GetSecret(ctx context.Context, _ string, _ string) ([]byte, error) {
 	f.gets++
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -261,6 +265,73 @@ func TestMessagesMissingSecretDoesNotDial(t *testing.T) {
 	}
 }
 
+func TestMessagesGenericSecretErrorReturnsError(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &fakeSecretStore{err: errors.New("store closed")}
+	p := newTestProvider(t, srv.URL, srv.Client(), store)
+
+	resp, err := p.Messages(t.Context(), llmdomain.AttemptRequest{
+		ProviderID: "hf",
+		Path:       "/v1/messages",
+		Body:       []byte(`{"model":"Smart"}`),
+	})
+	if err == nil {
+		t.Fatal("Messages() error = nil, want secret store error")
+	}
+	if resp != nil {
+		t.Fatalf("Messages() response = %#v, want nil", resp)
+	}
+	if !strings.Contains(err.Error(), "load credential for provider hf") {
+		t.Errorf("Messages() error = %q, want provider context", err.Error())
+	}
+	if !strings.Contains(err.Error(), "store closed") {
+		t.Errorf("Messages() error = %q, want wrapped store error", err.Error())
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("upstream hits = %d, want 0", got)
+	}
+}
+
+func TestMessagesCanceledContextWrapsContextError(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &fakeSecretStore{secret: []byte("hf-token")}
+	p := newTestProvider(t, srv.URL, srv.Client(), store)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	resp, err := p.Messages(ctx, llmdomain.AttemptRequest{
+		ProviderID: "hf",
+		Path:       "/v1/messages",
+		Body:       []byte(`{"model":"Smart"}`),
+	})
+	if err == nil {
+		t.Fatal("Messages() error = nil, want context cancellation error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Messages() error = %v, want context.Canceled", err)
+	}
+	if resp != nil {
+		t.Fatalf("Messages() response = %#v, want nil", resp)
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("upstream hits = %d, want 0", got)
+	}
+}
+
 func TestClassifyStatuses(t *testing.T) {
 	t.Parallel()
 
@@ -285,6 +356,9 @@ func TestClassifyStatuses(t *testing.T) {
 		{name: "429 http date", status: http.StatusTooManyRequests, retryAfter: futureDate, wantClass: llmdomain.FailureRateLimit, wantRetry: time.Hour},
 		{name: "429 invalid retry after", status: http.StatusTooManyRequests, retryAfter: "soon", wantClass: llmdomain.FailureRateLimit},
 		{name: "429 negative retry after", status: http.StatusTooManyRequests, retryAfter: "-5", wantClass: llmdomain.FailureRateLimit},
+		{name: "429 huge seconds", status: http.StatusTooManyRequests, retryAfter: "10000000000", wantClass: llmdomain.FailureRateLimit, wantRetry: maxRetryAfter},
+		{name: "429 overflowing seconds", status: http.StatusTooManyRequests, retryAfter: "99999999999999999999999999", wantClass: llmdomain.FailureRateLimit, wantRetry: maxRetryAfter},
+		{name: "429 far future http date", status: http.StatusTooManyRequests, retryAfter: fixedNow.Add(72 * time.Hour).Format(http.TimeFormat), wantClass: llmdomain.FailureRateLimit, wantRetry: maxRetryAfter},
 		{name: "429 past http date", status: http.StatusTooManyRequests, retryAfter: pastDate, wantClass: llmdomain.FailureRateLimit},
 		{name: "408", status: http.StatusRequestTimeout, retryAfter: "2", wantClass: llmdomain.FailureTransient, wantRetry: 2 * time.Second},
 		{name: "500", status: http.StatusInternalServerError, wantClass: llmdomain.FailureTransient},
@@ -545,6 +619,48 @@ func TestListModelsAndCountTokensUpstreamErrors(t *testing.T) {
 	}
 }
 
+func TestListModelsAndCountTokensResponseTooLarge(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(strings.Repeat("x", maxModelsBodyBytes+1)))
+		case "/v1/messages/count_tokens":
+			_, _ = w.Write([]byte(strings.Repeat("y", maxCountTokensBodyBytes+1)))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &fakeSecretStore{secret: []byte("hf-token")}
+	p := newTestProvider(t, srv.URL, srv.Client(), store)
+
+	_, err := p.ListModels(t.Context())
+	if err == nil {
+		t.Fatal("ListModels() error = nil, want response-too-large error")
+	}
+	if !strings.Contains(err.Error(), "exceeds limit") || !strings.Contains(err.Error(), "4194304") {
+		t.Errorf("ListModels() error = %q, want limit detail", err.Error())
+	}
+	if strings.Contains(err.Error(), "hf-token") || strings.Contains(err.Error(), "xxxx") {
+		t.Errorf("ListModels() error leaked secret or body: %q", err.Error())
+	}
+
+	_, err = p.CountTokens(t.Context(), []byte(`{}`))
+	if err == nil {
+		t.Fatal("CountTokens() error = nil, want response-too-large error")
+	}
+	if !strings.Contains(err.Error(), "exceeds limit") || !strings.Contains(err.Error(), "1048576") {
+		t.Errorf("CountTokens() error = %q, want limit detail", err.Error())
+	}
+	if strings.Contains(err.Error(), "hf-token") || strings.Contains(err.Error(), "yyyy") {
+		t.Errorf("CountTokens() error leaked secret or body: %q", err.Error())
+	}
+}
+
 func TestListModelsInvalidJSON(t *testing.T) {
 	t.Parallel()
 
@@ -621,6 +737,9 @@ func TestNewValidatesConfig(t *testing.T) {
 		{name: "unsupported scheme", mutate: func(c *Config) { c.BaseURL = "ftp://example.com" }},
 		{name: "empty host", mutate: func(c *Config) { c.BaseURL = "https://" }},
 		{name: "base URL userinfo", mutate: func(c *Config) { c.BaseURL = "https://user:supersecret@example.com" }},
+		{name: "base URL query", mutate: func(c *Config) { c.BaseURL = "https://example.com?token=supersecret" }},
+		{name: "base URL fragment", mutate: func(c *Config) { c.BaseURL = "https://example.com#supersecret" }},
+		{name: "base URL empty query", mutate: func(c *Config) { c.BaseURL = "https://example.com?" }},
 		{name: "malformed BaseURL", mutate: func(c *Config) { c.BaseURL = "https://exa mple.com" }},
 		{name: "empty SecretKey", mutate: func(c *Config) { c.SecretKey = "" }},
 		{name: "nil SecretStore", mutate: func(c *Config) { c.SecretStore = nil }},

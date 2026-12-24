@@ -206,7 +206,14 @@ func validateBaseURL(raw string) error {
 	if u.User != nil {
 		return errors.New("base_url must not include credentials")
 	}
+	if hasQueryOrFragment(u, raw) {
+		return errors.New("base_url must not include a query or fragment")
+	}
 	return validateBaseURLParts(strings.ToLower(u.Scheme), u.Hostname())
+}
+
+func hasQueryOrFragment(u *url.URL, raw string) bool {
+	return u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#")
 }
 
 func validateBaseURLParts(scheme, host string) error {

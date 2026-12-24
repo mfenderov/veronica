@@ -11,6 +11,7 @@ import (
 var Version = "0.1.0"
 
 func main() {
+	llmcli.ConfigureLogging(os.Stderr)
 	if err := llmcli.NewRootCmd(Version).Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
