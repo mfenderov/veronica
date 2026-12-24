@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mfenderov/veronica/internal/llmclient"
 	"github.com/mfenderov/veronica/internal/llmdomain"
 	"github.com/mfenderov/veronica/internal/osutil"
 )
@@ -1251,4 +1252,192 @@ func TestServeListenerReturnsServeError(t *testing.T) {
 	if err := serveListener(t.Context(), ln, http.NotFoundHandler()); err == nil {
 		t.Fatal("serveListener on closed listener = nil, want error")
 	}
+}
+
+func TestServeRuntimeControlAPIE2E(t *testing.T) {
+	t.Setenv(osutil.GatewayTokenEnv, "")
+	_, upstreamSrv := newFakeUpstream(t)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, fmt.Sprintf(`server:
+  addr: "127.0.0.1:0"
+default_zone: work
+zones:
+  work: {}
+providers:
+  hf:
+    dialect: anthropiccompat
+    zone: work
+    base_url: %s
+    credential:
+      secret: api_key
+`, upstreamSrv.URL))
+	seedProviderSecret(t, opts, "hf", "api_key", testProviderSecret)
+
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(controlTokenPath(paths))
+	if err != nil {
+		t.Fatalf("stat control token: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("control token mode = %o, want 600", info.Mode().Perm())
+	}
+	tokenData, err := os.ReadFile(controlTokenPath(paths))
+	if err != nil {
+		t.Fatalf("read control token: %v", err)
+	}
+	token := strings.TrimSpace(string(tokenData))
+	if !strings.HasPrefix(token, "ct_") {
+		t.Fatalf("control token = %q, want ct_ prefix", token)
+	}
+
+	statusNoAuth := doRequest(t, http.MethodGet, ts.URL+"/control/v1/status", "", nil)
+	assertHTTPStatus(t, statusNoAuth, http.StatusUnauthorized)
+
+	authHeaders := map[string]string{"Authorization": "Bearer " + token}
+	status := doRequest(t, http.MethodGet, ts.URL+"/control/v1/status", "", authHeaders)
+	assertHTTPStatus(t, status, http.StatusOK)
+	var snapshot llmdomain.StatusSnapshot
+	if err := json.Unmarshal([]byte(status.body), &snapshot); err != nil {
+		t.Fatalf("decode status: %v (body=%s)", err, status.body)
+	}
+	if snapshot.LLM != "ok" {
+		t.Fatalf("status llm = %q, want ok", snapshot.LLM)
+	}
+
+	health := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", nil)
+	assertHTTPStatus(t, health, http.StatusOK)
+
+	toggleOff := jsonRequest(t, ts.URL+"/control/v1/providers/hf/toggle", `{"enabled":false}`, authHeaders)
+	assertHTTPStatus(t, toggleOff, http.StatusOK)
+	modelsOff := doRequest(t, http.MethodGet, ts.URL+"/v1/models", "", nil)
+	assertHTTPStatus(t, modelsOff, http.StatusOK)
+	if strings.Contains(modelsOff.body, "hf/") {
+		t.Fatalf("models body %q includes disabled provider", modelsOff.body)
+	}
+	if !strings.Contains(modelsOff.body, `"data":[]`) {
+		t.Fatalf("models body = %q, want empty data", modelsOff.body)
+	}
+
+	toggleOn := jsonRequest(t, ts.URL+"/control/v1/providers/hf/toggle", `{"enabled":true}`, authHeaders)
+	assertHTTPStatus(t, toggleOn, http.StatusOK)
+	modelsOn := doRequest(t, http.MethodGet, ts.URL+"/v1/models", "", nil)
+	assertHTTPStatus(t, modelsOn, http.StatusOK)
+	for _, want := range []string{"hf/Fast", "hf/Smart"} {
+		if !strings.Contains(modelsOn.body, want) {
+			t.Fatalf("models body %q missing %q", modelsOn.body, want)
+		}
+	}
+
+	client, err := llmclient.New(llmclient.Config{BaseURL: ts.URL, Token: token})
+	if err != nil {
+		t.Fatalf("llmclient.New: %v", err)
+	}
+	eventCtx, cancelEvents := context.WithCancel(t.Context())
+	defer cancelEvents()
+	events, err := client.SubscribeEvents(eventCtx)
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+
+	const promptMarker = "secret-prompt-marker"
+	messages := doRequest(t, http.MethodPost, ts.URL+"/v1/messages",
+		fmt.Sprintf(`{"model":"hf/Smart","stream":true,"messages":[{"role":"user","content":%q}]}`, promptMarker),
+		map[string]string{"Content-Type": "application/json"})
+	assertHTTPStatus(t, messages, http.StatusOK)
+	if !strings.Contains(messages.body, "message_start") {
+		t.Fatalf("messages body missing message_start: %q", messages.body)
+	}
+
+	var event llmdomain.RequestEvent
+	select {
+	case ev, ok := <-events:
+		if !ok {
+			t.Fatal("event stream closed before event arrived")
+		}
+		event = ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for control event")
+	}
+	if event.Provider != "hf" || event.Model != "Smart" || event.Zone != "work" || event.StatusCode != http.StatusOK {
+		t.Fatalf("event = %+v, want hf/Smart work 200", event)
+	}
+	eventJSON, err := json.Marshal(event)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	if strings.Contains(string(eventJSON), promptMarker) {
+		t.Fatalf("event leaked prompt content: %s", eventJSON)
+	}
+
+	evilReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/control/v1/status", nil)
+	evilReq.Host = "evil.com"
+	evilReq.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(rec, evilReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("evil host status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestServeRuntimeNonLoopbackControlUsesGatewayToken(t *testing.T) {
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, minimalLLMConfig("0.0.0.0:0", "https://example.com"))
+	t.Setenv(osutil.GatewayTokenEnv, "gw-token")
+
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(controlTokenPath(paths)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("control token file created on non-loopback: %v", err)
+	}
+
+	noAuth := doRequest(t, http.MethodGet, ts.URL+"/control/v1/status", "", nil)
+	assertHTTPStatus(t, noAuth, http.StatusUnauthorized)
+	wrongAuth := doRequest(t, http.MethodGet, ts.URL+"/control/v1/status", "", map[string]string{"Authorization": "Bearer wrong"})
+	assertHTTPStatus(t, wrongAuth, http.StatusUnauthorized)
+	authHeaders := map[string]string{"Authorization": "Bearer gw-token"}
+	status := doRequest(t, http.MethodGet, ts.URL+"/control/v1/status", "", authHeaders)
+	assertHTTPStatus(t, status, http.StatusOK)
+	var snapshot llmdomain.StatusSnapshot
+	if err := json.Unmarshal([]byte(status.body), &snapshot); err != nil {
+		t.Fatalf("decode status: %v (body=%s)", err, status.body)
+	}
+	if snapshot.LLM != "ok" {
+		t.Fatalf("status llm = %q, want ok", snapshot.LLM)
+	}
+
+	healthNoAuth := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", nil)
+	assertHTTPStatus(t, healthNoAuth, http.StatusUnauthorized)
+	health := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", authHeaders)
+	assertHTTPStatus(t, health, http.StatusOK)
 }

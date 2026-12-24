@@ -19,6 +19,7 @@ import (
 
 	"github.com/mfenderov/veronica/internal/httpkit"
 	"github.com/mfenderov/veronica/internal/llmconfig"
+	"github.com/mfenderov/veronica/internal/llmcontrol"
 	"github.com/mfenderov/veronica/internal/llmdomain"
 	"github.com/mfenderov/veronica/internal/llmengine"
 	"github.com/mfenderov/veronica/internal/llmprovider/anthropiccompat"
@@ -118,7 +119,14 @@ func shutdownServer(ctx context.Context, srv *http.Server, errCh <-chan error) e
 }
 
 func buildServeRuntime(ctx context.Context, opts globalOptions, version, configPath string) (*serveRuntime, error) {
-	cfg, err := loadLLMConfig(opts, configPath)
+	paths, err := resolvePaths(opts)
+	if err != nil {
+		return nil, err
+	}
+	if configPath == "" {
+		configPath = paths.LLMConfig
+	}
+	cfg, err := llmconfig.Load(configPath)
 	if err != nil {
 		return nil, err
 	}
@@ -130,23 +138,12 @@ func buildServeRuntime(ctx context.Context, opts globalOptions, version, configP
 	if err != nil {
 		return nil, err
 	}
-	rt, err := newServeRuntime(ctx, cfg, store, version, loopback, gatewayToken)
+	rt, err := newServeRuntime(ctx, cfg, store, version, loopback, gatewayToken, paths, configPath)
 	if err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return rt, nil
-}
-
-func loadLLMConfig(opts globalOptions, configPath string) (*llmconfig.Config, error) {
-	paths, err := resolvePaths(opts)
-	if err != nil {
-		return nil, err
-	}
-	if configPath == "" {
-		configPath = paths.LLMConfig
-	}
-	return llmconfig.Load(configPath)
 }
 
 func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
@@ -164,8 +161,12 @@ func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
 	return true, "", nil
 }
 
-func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, gatewayToken string) (*serveRuntime, error) {
+func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, gatewayToken string, paths Paths, configPath string) (*serveRuntime, error) {
 	pruneRequestLogs(ctx, store)
+	controlToken, err := ensureControlToken(paths, loopback, gatewayToken)
+	if err != nil {
+		return nil, err
+	}
 	providers, err := buildProviders(cfg, store, version)
 	if err != nil {
 		return nil, err
@@ -174,13 +175,25 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 	if err != nil {
 		return nil, err
 	}
-	engine, err := newEngine(cfg, providers, aliases, store, version, loopback, gatewayToken)
+	engine, err := newEngine(cfg, providers, aliases, store, version, loopback, gatewayToken, configPath)
 	if err != nil {
 		return nil, fmt.Errorf("build engine: %w", err)
 	}
+	authFlow := newCopilotAuthFlow(cfg, store)
+	controlHandler, err := llmcontrol.New(llmcontrol.Config{
+		Read:    engine,
+		Control: engine,
+		Auth:    authFlow,
+		Events:  engine,
+		Token:   controlToken,
+		Now:     time.Now,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build control handler: %w", err)
+	}
 	stopPrune := startPruneLoop(ctx, store)
 	return &serveRuntime{
-		Handler: wrapServeHandler(engine.Handler(), loopback),
+		Handler: wrapServeHandler(mountControl(engine.Handler(), controlHandler), loopback),
 		Close: func() error {
 			stopPrune()
 			return store.Close()
@@ -245,9 +258,10 @@ func wrapServeHandler(handler http.Handler, loopback bool) http.Handler {
 	return handler
 }
 
-func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, version string, loopback bool, gatewayToken string) (*llmengine.Engine, error) {
+func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, version string, loopback bool, gatewayToken, configPath string) (*llmengine.Engine, error) {
 	return llmengine.New(llmengine.Config{
 		Version:             version,
+		ConfigPath:          configPath,
 		DefaultZone:         llmdomain.Zone(cfg.DefaultZone),
 		Zones:               cfg.ZoneList(),
 		Providers:           providers,
@@ -255,6 +269,7 @@ func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases ma
 		Logs:                store,
 		ModelCache:          store,
 		Cooldowns:           store,
+		RuntimeState:        store,
 		Now:                 time.Now,
 		MaxBodyBytes:        cfg.Server.MaxBodyBytes,
 		TTFTTimeout:         60 * time.Second,
