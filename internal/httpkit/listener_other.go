@@ -1,6 +1,6 @@
 //go:build !linux && !darwin
 
-package transport
+package httpkit
 
 import "net"
 

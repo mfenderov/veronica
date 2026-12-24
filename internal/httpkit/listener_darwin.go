@@ -1,6 +1,6 @@
 //go:build darwin
 
-package transport
+package httpkit
 
 import "syscall"
 

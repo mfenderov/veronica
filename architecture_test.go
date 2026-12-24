@@ -26,9 +26,13 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("meta", "internal/meta").
 			MayOnlyImport("internal/domain", "internal/registry", "internal/auth"),
 
+		// Shared bearer auth and listener helpers
+		goarch.Layer("httpkit", "internal/httpkit").
+			MayOnlyImport(),
+
 		// Transports connect downstream and upstream MCPs
 		goarch.Layer("transport", "internal/transport").
-			MayOnlyImport("internal/domain", "internal/registry", "internal/auth"),
+			MayOnlyImport("internal/domain", "internal/registry", "internal/auth", "internal/httpkit"),
 
 		// Config persistence
 		goarch.Layer("config", "internal/config").

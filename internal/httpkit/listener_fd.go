@@ -1,4 +1,4 @@
-package transport
+package httpkit
 
 import (
 	"fmt"
