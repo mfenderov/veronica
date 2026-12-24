@@ -525,6 +525,156 @@ aliases:
 	}
 }
 
+func seedProviderSecret(t *testing.T, opts globalOptions, provider, key, secret string) {
+	t.Helper()
+	store, err := openStore(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	if err := store.PutSecret(t.Context(), provider, key, []byte(secret)); err != nil {
+		_ = store.Close()
+		t.Fatalf("PutSecret: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+}
+
+func TestServeRuntimeSupportsOpenCodeGo(t *testing.T) {
+	t.Parallel()
+	var (
+		mu      sync.Mutex
+		auth    string
+		session string
+		agent   string
+	)
+	var hits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		auth = r.Header.Get("Authorization")
+		session = r.Header.Get("x-opencode-session")
+		agent = r.Header.Get("User-Agent")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, testSSEBody)
+	}))
+	t.Cleanup(upstream.Close)
+
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, fmt.Sprintf(`server:
+  addr: "127.0.0.1:0"
+zones:
+  work: {}
+providers:
+  oc:
+    dialect: opencodego
+    zone: work
+    base_url: %s
+    credential:
+      secret: token
+`, upstream.URL))
+	seedProviderSecret(t, opts, "oc", "token", "oc-secret")
+
+	rt, err := buildServeRuntime(t.Context(), opts, "v9.9.9", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	resp := jsonRequest(t, ts.URL+"/z/work/v1/messages",
+		`{"model":"oc/Smart","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	assertHTTPStatus(t, resp, http.StatusOK)
+	if !strings.Contains(resp.body, "message_start") {
+		t.Fatalf("response body missing message_start: %q", resp.body)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1", got)
+	}
+	mu.Lock()
+	gotAuth, gotSession, gotAgent := auth, session, agent
+	mu.Unlock()
+	if gotAuth != "Bearer oc-secret" {
+		t.Fatalf("upstream Authorization = %q, want Bearer oc-secret", gotAuth)
+	}
+	if gotSession == "" {
+		t.Fatal("upstream x-opencode-session = empty, want non-empty")
+	}
+	if gotAgent != "veronica-llm/v9.9.9" {
+		t.Fatalf("upstream User-Agent = %q, want veronica-llm/v9.9.9", gotAgent)
+	}
+}
+
+func TestServeRuntimeSupportsGitHubCopilotProviderConfig(t *testing.T) {
+	t.Parallel()
+	t.Run("github.com missing secret fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := runtimeTestOpts(t, dir)
+		writeLLMConfig(t, dir, fmt.Sprintf(`server:
+  addr: "127.0.0.1:0"
+zones:
+  work: {}
+providers:
+  copilot:
+    dialect: githubcopilot
+    zone: work
+    base_url: %s
+    credential:
+      secret: copilot
+`, "https://github.com"))
+		rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+		if err != nil {
+			t.Fatalf("buildServeRuntime: %v", err)
+		}
+		ts := httptest.NewServer(rt.Handler)
+		t.Cleanup(func() {
+			ts.Close()
+			if err := rt.Close(); err != nil {
+				t.Errorf("close runtime: %v", err)
+			}
+		})
+
+		resp := jsonRequest(t, ts.URL+"/z/work/v1/messages",
+			`{"model":"copilot/Smart","messages":[]}`, nil)
+		assertHTTPStatus(t, resp, http.StatusUnauthorized)
+		assertErrorBodyContains(t, resp, `"type":"error"`, "authentication_error")
+	})
+	t.Run("ghe host builds", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := runtimeTestOpts(t, dir)
+		writeLLMConfig(t, dir, `server:
+  addr: "127.0.0.1:0"
+zones:
+  work: {}
+providers:
+  copilot:
+    dialect: githubcopilot
+    zone: work
+    base_url: https://acme.ghe.com
+    credential:
+      secret: copilot
+`)
+		rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+		if err != nil {
+			t.Fatalf("buildServeRuntime(ghe): %v", err)
+		}
+		if err := rt.Close(); err != nil {
+			t.Fatalf("close runtime: %v", err)
+		}
+	})
+}
+
 func TestServeLoopbackGuardRejectsEvilHost(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -891,8 +1041,59 @@ func TestHTTPClientSettings(t *testing.T) {
 	assertTransportSettings(t, unary)
 }
 
+func TestMetadataClientSettings(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		client      *http.Client
+		wantTimeout time.Duration
+	}{
+		{name: "metadata", client: newMetadataHTTPClient(), wantTimeout: 5 * time.Second},
+		{name: "copilot streaming", client: newCopilotStreamingHTTPClient(), wantTimeout: 0},
+		{name: "copilot unary", client: newCopilotUnaryHTTPClient(), wantTimeout: unaryTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.client.Timeout != tt.wantTimeout {
+				t.Fatalf("Timeout = %v, want %v", tt.client.Timeout, tt.wantTimeout)
+			}
+			if tt.client.CheckRedirect == nil {
+				t.Fatal("CheckRedirect = nil, want redirect rejection")
+			}
+			assertRejectsRedirects(t, tt.client)
+			assertPublicTransportSettings(t, tt.client)
+		})
+	}
+}
+
+func assertPublicTransportSettings(t *testing.T, client *http.Client) {
+	t.Helper()
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", client.Transport)
+	}
+	if tr.DialContext == nil {
+		t.Fatal("DialContext = nil, want SSRF-safe public dialer")
+	}
+	if tr.Proxy == nil {
+		t.Fatal("Proxy = nil, want ProxyFromEnvironment")
+	}
+	if !tr.DisableCompression {
+		t.Fatal("DisableCompression = false, want true")
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 = false, want true")
+	}
+	if tr.ResponseHeaderTimeout != 90*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 90s", tr.ResponseHeaderTimeout)
+	}
+}
+
 func assertRejectsRedirects(t *testing.T, client *http.Client) {
 	t.Helper()
+	if client.CheckRedirect == nil {
+		t.Fatal("CheckRedirect = nil, want redirect rejection")
+	}
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/redirect", http.NoBody)
 	if err := client.CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)

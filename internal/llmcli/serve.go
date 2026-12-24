@@ -8,9 +8,11 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,6 +22,8 @@ import (
 	"github.com/mfenderov/veronica/internal/llmdomain"
 	"github.com/mfenderov/veronica/internal/llmengine"
 	"github.com/mfenderov/veronica/internal/llmprovider/anthropiccompat"
+	"github.com/mfenderov/veronica/internal/llmprovider/githubcopilot"
+	"github.com/mfenderov/veronica/internal/llmprovider/opencodego"
 	"github.com/mfenderov/veronica/internal/llmstore"
 	"github.com/mfenderov/veronica/internal/osutil"
 	"github.com/spf13/cobra"
@@ -30,6 +34,7 @@ const (
 	readHeaderTimeout     = 30 * time.Second
 	serverIdleTimeout     = 5 * time.Minute
 	unaryTimeout          = 15 * time.Second
+	metadataTimeout       = 5 * time.Second
 	responseHeaderTimeout = 90 * time.Second
 	idleConnTimeout       = 90 * time.Second
 	maxIdleConns          = 100
@@ -161,7 +166,7 @@ func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
 
 func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, gatewayToken string) (*serveRuntime, error) {
 	pruneRequestLogs(ctx, store)
-	providers, err := buildProviders(cfg, store)
+	providers, err := buildProviders(cfg, store, version)
 	if err != nil {
 		return nil, err
 	}
@@ -263,11 +268,11 @@ func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases ma
 	})
 }
 
-func buildProviders(cfg *llmconfig.Config, store *llmstore.Store) ([]llmdomain.Provider, error) {
+func buildProviders(cfg *llmconfig.Config, store *llmstore.Store, version string) ([]llmdomain.Provider, error) {
 	ids := slices.Sorted(maps.Keys(cfg.Providers))
 	providers := make([]llmdomain.Provider, 0, len(ids))
 	for _, id := range ids {
-		provider, err := buildProvider(id, cfg.Providers[id], store)
+		provider, err := buildProvider(id, cfg.Providers[id], store, version)
 		if err != nil {
 			return nil, err
 		}
@@ -276,11 +281,29 @@ func buildProviders(cfg *llmconfig.Config, store *llmstore.Store) ([]llmdomain.P
 	return providers, nil
 }
 
-func buildProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store) (llmdomain.Provider, error) {
-	if pc.Dialect != anthropiccompat.Dialect {
-		return nil, fmt.Errorf("provider %q: unsupported dialect %q", id, pc.Dialect)
+func buildProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store, version string) (llmdomain.Provider, error) {
+	provider, err := newProvider(id, pc, store, version)
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: %w", id, err)
 	}
-	provider, err := anthropiccompat.New(anthropiccompat.Config{
+	return provider, nil
+}
+
+func newProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store, version string) (llmdomain.Provider, error) {
+	switch pc.Dialect {
+	case anthropiccompat.Dialect:
+		return newAnthropicCompatProvider(id, pc, store)
+	case opencodego.Dialect:
+		return newOpenCodeGoProvider(id, pc, store, version)
+	case githubcopilot.Dialect:
+		return newGitHubCopilotProvider(id, pc, store)
+	default:
+		return nil, fmt.Errorf("unsupported dialect %q", pc.Dialect)
+	}
+}
+
+func newAnthropicCompatProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store) (llmdomain.Provider, error) {
+	return anthropiccompat.New(anthropiccompat.Config{
 		ID:           id,
 		Zone:         llmdomain.Zone(pc.Zone),
 		BaseURL:      pc.BaseURL,
@@ -290,10 +313,56 @@ func buildProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store
 		UnaryClient:  newUnaryHTTPClient(),
 		Now:          time.Now,
 	})
+}
+
+func newOpenCodeGoProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store, version string) (llmdomain.Provider, error) {
+	return opencodego.New(opencodego.Config{
+		ID:                id,
+		Zone:              llmdomain.Zone(pc.Zone),
+		BaseURL:           pc.BaseURL,
+		SecretKey:         pc.Credential.Secret,
+		CredentialCommand: pc.Credential.Command,
+		SecretStore:       store,
+		StreamClient:      newStreamingHTTPClient(),
+		UnaryClient:       newUnaryHTTPClient(),
+		MetadataClient:    newMetadataHTTPClient(),
+		Now:               time.Now,
+		Version:           version,
+		FetchMetadata:     pc.FetchMetadata,
+	})
+}
+
+func newGitHubCopilotProvider(id string, pc llmconfig.ProviderConfig, store *llmstore.Store) (llmdomain.Provider, error) {
+	host, err := githubHostFromBaseURL(pc.BaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("provider %q: %w", id, err)
+		return nil, err
 	}
-	return provider, nil
+	return githubcopilot.New(githubcopilot.Config{
+		ID:            id,
+		Zone:          llmdomain.Zone(pc.Zone),
+		SecretKey:     pc.Credential.Secret,
+		SecretStore:   store,
+		OAuthClientID: oauthClientID(pc),
+		GitHubHost:    host,
+		StreamClient:  newCopilotStreamingHTTPClient(),
+		UnaryClient:   newCopilotUnaryHTTPClient(),
+		Now:           time.Now,
+	})
+}
+
+func githubHostFromBaseURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", errors.New("invalid github copilot base_url")
+	}
+	return strings.ToLower(u.Hostname()), nil
+}
+
+func oauthClientID(pc llmconfig.ProviderConfig) string {
+	if pc.OAuth == nil {
+		return ""
+	}
+	return pc.OAuth.ClientID
 }
 
 func buildAliases(cfg *llmconfig.Config) (map[llmdomain.Zone]map[string]llmengine.Alias, error) {
@@ -344,20 +413,32 @@ func parseEngineTarget(ref string) (llmengine.Target, error) {
 	return llmengine.Target{ProviderID: providerID, Model: modelID}, nil
 }
 
-func newStreamingHTTPClient() *http.Client {
+func newHTTPClient(timeout time.Duration, transport *http.Transport) *http.Client {
 	return &http.Client{
-		Timeout:       0,
+		Timeout:       timeout,
 		CheckRedirect: rejectRedirects,
-		Transport:     newTransport(),
+		Transport:     transport,
 	}
 }
 
+func newStreamingHTTPClient() *http.Client {
+	return newHTTPClient(0, newTransport())
+}
+
 func newUnaryHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout:       unaryTimeout,
-		CheckRedirect: rejectRedirects,
-		Transport:     newTransport(),
-	}
+	return newHTTPClient(unaryTimeout, newTransport())
+}
+
+func newMetadataHTTPClient() *http.Client {
+	return newHTTPClient(metadataTimeout, httpkit.NewPublicTransport())
+}
+
+func newCopilotStreamingHTTPClient() *http.Client {
+	return newHTTPClient(0, httpkit.NewPublicTransport())
+}
+
+func newCopilotUnaryHTTPClient() *http.Client {
+	return newHTTPClient(unaryTimeout, httpkit.NewPublicTransport())
 }
 
 func rejectRedirects(*http.Request, []*http.Request) error {
