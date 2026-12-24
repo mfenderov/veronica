@@ -2,10 +2,12 @@ package llmstore
 
 import (
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/mfenderov/veronica/internal/llmdomain"
+	"github.com/mfenderov/veronica/internal/secret"
 )
 
 func TestRequestLogInsertRecentPruneAndFailureCounter(t *testing.T) {
@@ -191,6 +193,37 @@ func TestPruneRequestLogsKeepsNewestMaxRows(t *testing.T) {
 	deleted, err = st.PruneRequestLogs(ctx, base.Add(time.Hour), 0)
 	if err != nil || deleted != 2 {
 		t.Fatalf("PruneRequestLogs(by age) = %d, %v; want 2, nil", deleted, err)
+	}
+}
+
+func TestPruneRequestLogsByAgeUsesOptions(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "llm.db")
+	ks, err := secret.NewKeyStore(secret.KeyStoreConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	st, err := Open(t.Context(), Options{Path: path, KeyStore: ks, Now: func() time.Time { return now }, MaxRequestLogRows: 10, RequestLogMaxAge: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	old := llmdomain.RequestLog{RequestID: "old", Timestamp: now.Add(-3 * time.Hour), Zone: "work", Provider: "p", Model: "m"}
+	recent := llmdomain.RequestLog{RequestID: "new", Timestamp: now.Add(-time.Hour), Zone: "work", Provider: "p", Model: "m"}
+	if err := st.InsertRequestLog(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertRequestLog(t.Context(), recent); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := st.PruneRequestLogsByAge(t.Context())
+	if err != nil || deleted != 1 {
+		t.Fatalf("PruneRequestLogsByAge = %d, %v; want 1 nil", deleted, err)
+	}
+	rows, _ := st.RecentRequestLogs(t.Context(), 10)
+	if len(rows) != 1 || rows[0].RequestID != "new" {
+		t.Fatalf("remaining rows = %+v", rows)
 	}
 }
 

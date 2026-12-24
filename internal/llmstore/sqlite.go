@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,7 +29,11 @@ const (
 	keyIDBytes        = 8
 	defaultMaxLogRows = 50000
 	defaultMaxLogAge  = 30 * 24 * time.Hour
+	dsnPragmas        = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=secure_delete(ON)&_pragma=temp_store(MEMORY)"
 )
+
+// ErrStoreClosed is returned when an operation requires a closed store.
+var ErrStoreClosed = errors.New("llmstore: store closed")
 
 var (
 	_ llmdomain.SecretStore       = (*Store)(nil)
@@ -55,6 +61,8 @@ type Store struct {
 	maxRequestLogRows int
 	requestLogMaxAge  time.Duration
 	logWriteFailures  atomic.Uint64
+	mu                sync.RWMutex
+	closed            bool
 }
 
 type rowScanner interface {
@@ -98,6 +106,12 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 
 // Close closes the database connection and clears the in-memory DEK.
 func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	err := s.db.Close()
 	s.dek.Clear()
 	if err != nil {
@@ -167,7 +181,7 @@ func statNonEmpty(path string) (bool, error) {
 }
 
 func openDB(ctx context.Context, path string, existedNonEmpty bool, now func() time.Time) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, fmt.Errorf("llmstore: open sqlite: %w", err)
 	}
@@ -179,10 +193,13 @@ func openDB(ctx context.Context, path string, existedNonEmpty bool, now func() t
 	return db, nil
 }
 
+func dsn(path string) string {
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), OmitHost: true}
+	u.RawQuery = dsnPragmas
+	return u.String()
+}
+
 func initDB(ctx context.Context, db *sql.DB, path string, existedNonEmpty bool, now func() time.Time) error {
-	if err := execPragmas(ctx, db); err != nil {
-		return err
-	}
 	if err := chmodSidecars(path); err != nil {
 		return err
 	}
@@ -190,22 +207,6 @@ func initDB(ctx context.Context, db *sql.DB, path string, existedNonEmpty bool, 
 		return err
 	}
 	return chmodSidecars(path)
-}
-
-func execPragmas(ctx context.Context, db *sql.DB) error {
-	pragmas := [...]string{
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA secure_delete=ON",
-		"PRAGMA temp_store=MEMORY",
-	}
-	for _, pragma := range pragmas {
-		if _, err := db.ExecContext(ctx, pragma); err != nil {
-			return fmt.Errorf("llmstore: %s: %w", pragma, err)
-		}
-	}
-	return nil
 }
 
 func chmodSidecars(path string) error {

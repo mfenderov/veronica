@@ -17,6 +17,11 @@ const (
 
 // PutSecret encrypts plaintext and upserts the provider/key row.
 func (s *Store) PutSecret(ctx context.Context, provider, keyName string, plaintext []byte) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
 	dek := s.dek.Bytes()
 	defer clear(dek)
 	aad := secret.SecretAAD(secretFormatVersion, secretTableName, provider, keyName)
@@ -38,6 +43,11 @@ ON CONFLICT(provider, key_name) DO UPDATE SET
 
 // GetSecret returns the decrypted plaintext for a stored secret.
 func (s *Store) GetSecret(ctx context.Context, provider, keyName string) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
 	var formatVersion int64
 	var blob []byte
 	err := s.db.QueryRowContext(ctx,

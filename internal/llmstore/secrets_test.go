@@ -3,6 +3,7 @@ package llmstore
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,6 +91,76 @@ func TestGetSecretRejectsUnsupportedFormatVersion(t *testing.T) {
 	}
 	if _, err := st.GetSecret(ctx, "hf", "api_key"); err == nil || errors.Is(err, llmdomain.ErrSecretNotFound) {
 		t.Fatalf("GetSecret unsupported version error = %v, want non-not-found error", err)
+	}
+}
+
+func TestConcurrentCloseAndSecretOps(t *testing.T) {
+	t.Parallel()
+	st, _ := newTestStore(t)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = st.PutSecret(t.Context(), "p", "k", []byte("v"))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, _ = st.GetSecret(t.Context(), "p", "k")
+		}
+	}()
+	wg.Wait()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSecret(t.Context(), "p", "k", []byte("v")); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("PutSecret after Close = %v, want ErrStoreClosed", err)
+	}
+	if _, err := st.GetSecret(t.Context(), "p", "k"); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("GetSecret after Close = %v, want ErrStoreClosed", err)
+	}
+}
+
+func TestConcurrentSecretOpsAndClose(t *testing.T) {
+	t.Parallel()
+	st, _ := newTestStore(t)
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			if err := st.PutSecret(ctx, "p", "k", []byte("v")); err != nil && !errors.Is(err, ErrStoreClosed) {
+				t.Errorf("PutSecret: %v", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			if _, err := st.GetSecret(ctx, "p", "k"); err != nil &&
+				!errors.Is(err, ErrStoreClosed) && !errors.Is(err, llmdomain.ErrSecretNotFound) {
+				t.Errorf("GetSecret: %v", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := st.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	wg.Wait()
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := st.PutSecret(ctx, "p", "k", []byte("v")); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("PutSecret after Close = %v, want ErrStoreClosed", err)
+	}
+	if _, err := st.GetSecret(ctx, "p", "k"); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("GetSecret after Close = %v, want ErrStoreClosed", err)
 	}
 }
 

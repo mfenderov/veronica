@@ -2,9 +2,11 @@ package llmstore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +79,35 @@ func TestOpenAppliesSQLitePragmas(t *testing.T) {
 		var got int
 		if err := st.db.QueryRowContext(ctx, check.pragma).Scan(&got); err != nil || got != check.want {
 			t.Errorf("%s = %d, %v; want %d", check.pragma, got, err, check.want)
+		}
+	}
+}
+
+func TestDSNPragmasOnFreshConnection(t *testing.T) {
+	t.Parallel()
+	st, path := newTestStore(t)
+	_ = st
+	db, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, tc := range []struct {
+		pragma string
+		want   string
+	}{
+		{"PRAGMA busy_timeout", "5000"},
+		{"PRAGMA foreign_keys", "1"},
+		{"PRAGMA secure_delete", "1"},
+		{"PRAGMA temp_store", "2"},
+		{"PRAGMA journal_mode", "wal"},
+	} {
+		var got string
+		if err := db.QueryRow(tc.pragma).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", tc.pragma, err)
+		}
+		if !strings.EqualFold(got, tc.want) {
+			t.Errorf("%s = %q, want %q", tc.pragma, got, tc.want)
 		}
 	}
 }

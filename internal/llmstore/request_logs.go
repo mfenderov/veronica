@@ -108,6 +108,12 @@ func (s *Store) PruneRequestLogs(ctx context.Context, olderThan time.Time, maxRo
 	return s.deleteRequestLogs(ctx, ids)
 }
 
+// PruneRequestLogsByAge deletes request logs beyond the configured max age
+// and max row count.
+func (s *Store) PruneRequestLogsByAge(ctx context.Context) (int64, error) {
+	return s.PruneRequestLogs(ctx, s.now().Add(-s.requestLogMaxAge), s.maxRequestLogRows)
+}
+
 func (s *Store) pruneIDs(ctx context.Context, olderThan time.Time, maxRows int) ([]int64, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, ts FROM request_logs ORDER BY id DESC`)
 	if err != nil {
