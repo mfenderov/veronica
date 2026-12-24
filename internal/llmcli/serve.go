@@ -117,7 +117,7 @@ func buildServeRuntime(ctx context.Context, opts globalOptions, version, configP
 	if err != nil {
 		return nil, err
 	}
-	loopback, token, err := resolveServeAuth(cfg)
+	loopback, gatewayToken, err := resolveServeAuth(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func buildServeRuntime(ctx context.Context, opts globalOptions, version, configP
 	if err != nil {
 		return nil, err
 	}
-	rt, err := newServeRuntime(ctx, cfg, store, version, loopback, token)
+	rt, err := newServeRuntime(ctx, cfg, store, version, loopback, gatewayToken)
 	if err != nil {
 		_ = store.Close()
 		return nil, err
@@ -145,17 +145,21 @@ func loadLLMConfig(opts globalOptions, configPath string) (*llmconfig.Config, er
 }
 
 func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
-	if loopback, err := httpkit.IsLoopbackAddr(cfg.Server.Addr); err == nil && loopback {
-		return true, "", nil
-	}
-	token, err := osutil.LoadGatewayToken(cfg.Server.GatewayTokenFile)
+	loopback, err := httpkit.IsLoopbackAddr(cfg.Server.Addr)
 	if err != nil {
-		return false, "", fmt.Errorf("non-loopback bind %q requires gateway token: %w", cfg.Server.Addr, err)
+		loopback = false
 	}
-	return false, token, nil
+	token, loadErr := osutil.LoadGatewayToken(cfg.Server.GatewayTokenFile)
+	if loadErr == nil {
+		return loopback, token, nil
+	}
+	if !loopback {
+		return false, "", fmt.Errorf("non-loopback bind %q requires gateway token: %w", cfg.Server.Addr, loadErr)
+	}
+	return true, "", nil
 }
 
-func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, token string) (*serveRuntime, error) {
+func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, gatewayToken string) (*serveRuntime, error) {
 	pruneRequestLogs(ctx, store)
 	providers, err := buildProviders(cfg, store)
 	if err != nil {
@@ -165,13 +169,13 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 	if err != nil {
 		return nil, err
 	}
-	engine, err := newEngine(cfg, providers, aliases, store, version)
+	engine, err := newEngine(cfg, providers, aliases, store, version, loopback, gatewayToken)
 	if err != nil {
 		return nil, fmt.Errorf("build engine: %w", err)
 	}
 	stopPrune := startPruneLoop(ctx, store)
 	return &serveRuntime{
-		Handler: wrapServeHandler(engine.Handler(), loopback, token),
+		Handler: wrapServeHandler(engine.Handler(), loopback),
 		Close: func() error {
 			stopPrune()
 			return store.Close()
@@ -229,14 +233,14 @@ func startPruneLoop(ctx context.Context, store *llmstore.Store) func() {
 	}
 }
 
-func wrapServeHandler(handler http.Handler, loopback bool, token string) http.Handler {
+func wrapServeHandler(handler http.Handler, loopback bool) http.Handler {
 	if loopback {
 		return httpkit.LoopbackGuard(handler)
 	}
-	return httpkit.WithBearerAuth(handler, token)
+	return handler
 }
 
-func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, version string) (*llmengine.Engine, error) {
+func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, version string, loopback bool, gatewayToken string) (*llmengine.Engine, error) {
 	return llmengine.New(llmengine.Config{
 		Version:      version,
 		DefaultZone:  llmdomain.Zone(cfg.DefaultZone),
@@ -247,6 +251,9 @@ func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases ma
 		ModelCache:   store,
 		Now:          time.Now,
 		MaxBodyBytes: cfg.Server.MaxBodyBytes,
+		ZoneTokens:   store,
+		GatewayToken: gatewayToken,
+		Loopback:     loopback,
 	})
 }
 

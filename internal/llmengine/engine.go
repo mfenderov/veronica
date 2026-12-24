@@ -41,6 +41,9 @@ type Config struct {
 	Now          func() time.Time
 	MaxBodyBytes int64
 	Readiness    func() Readiness
+	ZoneTokens   llmdomain.ZoneTokenStore
+	GatewayToken string
+	Loopback     bool
 }
 
 // Engine routes requests, forwards upstream responses, and records attempt logs.
@@ -56,6 +59,9 @@ type Engine struct {
 	now            func() time.Time
 	maxBodyBytes   int64
 	readinessFn    func() Readiness
+	zoneTokens     llmdomain.ZoneTokenStore
+	gatewayToken   string
+	loopback       bool
 }
 
 // New validates cfg and builds an Engine.
@@ -86,6 +92,9 @@ func New(cfg Config) (*Engine, error) {
 		now:            defaultNow(cfg.Now),
 		maxBodyBytes:   defaultMaxBodyBytesValue(cfg.MaxBodyBytes),
 		readinessFn:    cfg.Readiness,
+		zoneTokens:     cfg.ZoneTokens,
+		gatewayToken:   cfg.GatewayToken,
+		loopback:       cfg.Loopback,
 	}, nil
 }
 

@@ -319,6 +319,7 @@ func newHarness(t *testing.T, mutate func(*Config)) *harness {
 		ModelCache:   cache,
 		Now:          newStepClock().Now,
 		MaxBodyBytes: defaultMaxBodyBytes,
+		Loopback:     true,
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -1647,6 +1648,7 @@ func newValidationConfig() Config {
 		ModelCache:   newFakeModelCache(),
 		Now:          newStepClock().Now,
 		MaxBodyBytes: defaultMaxBodyBytes,
+		Loopback:     true,
 	}
 }
 
@@ -1807,6 +1809,7 @@ func TestNewDefaultsAndValidAliases(t *testing.T) {
 		ModelCache:   newFakeModelCache(),
 		Now:          nil,
 		MaxBodyBytes: 0,
+		Loopback:     true,
 	}
 	engine, err := New(cfg)
 	if err != nil {

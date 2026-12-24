@@ -28,29 +28,6 @@ type Alias struct {
 	Fallbacks []Target
 }
 
-func (e *Engine) resolveZone(r *http.Request) (llmdomain.Zone, *apiError) {
-	raw := r.PathValue("zone")
-	if raw == "" {
-		if e.defaultZone == "" {
-			return "", &apiError{
-				status:  http.StatusBadRequest,
-				kind:    errorTypeInvalidRequest,
-				message: "zone required: use /z/<zone>/v1/... or set default_zone",
-			}
-		}
-		return e.defaultZone, nil
-	}
-	zone := llmdomain.Zone(raw)
-	if _, ok := e.zones[zone]; !ok {
-		return "", &apiError{
-			status:  http.StatusNotFound,
-			kind:    errorTypeNotFound,
-			message: "unknown zone",
-		}
-	}
-	return zone, nil
-}
-
 func (e *Engine) readBody(w http.ResponseWriter, r *http.Request) ([]byte, *apiError) {
 	limited := http.MaxBytesReader(w, r.Body, e.maxBodyBytes)
 	body, err := io.ReadAll(limited)

@@ -2,6 +2,7 @@ package llmcli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -456,6 +457,210 @@ func TestServeNonLoopbackRequiresBearerToken(t *testing.T) {
 			}
 		})
 	}
+}
+
+func twoZoneLLMConfig(addr, defaultZone, upstreamURL string) string {
+	defaultLine := ""
+	if defaultZone != "" {
+		defaultLine = fmt.Sprintf("default_zone: %s\n", defaultZone)
+	}
+	return fmt.Sprintf(`server:
+  addr: %q
+%szones:
+  work: {}
+  personal: {}
+providers:
+  hf:
+    dialect: anthropiccompat
+    zone: work
+    base_url: %s
+    credential:
+      secret: api_key
+  pers:
+    dialect: anthropiccompat
+    zone: personal
+    base_url: %s
+    credential:
+      secret: api_key
+`, addr, defaultLine, upstreamURL, upstreamURL)
+}
+
+func seedRuntimeState(t *testing.T, opts globalOptions, secrets, zoneTokens map[string]string) {
+	t.Helper()
+	store, err := openStore(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	for provider, secret := range secrets {
+		if err := store.PutSecret(t.Context(), provider, "api_key", []byte(secret)); err != nil {
+			t.Fatalf("PutSecret(%q): %v", provider, err)
+		}
+	}
+	for zone, token := range zoneTokens {
+		hash := sha256.Sum256([]byte(token))
+		if _, err := store.CreateZoneToken(t.Context(), llmdomain.Zone(zone), hash[:], "test", now); err != nil {
+			t.Fatalf("CreateZoneToken(%q): %v", zone, err)
+		}
+	}
+}
+
+func jsonRequest(t *testing.T, url, body string, extraHeaders map[string]string) httpResult {
+	t.Helper()
+	headers := map[string]string{"Content-Type": "application/json"}
+	for name, value := range extraHeaders {
+		headers[name] = value
+	}
+	return doRequest(t, http.MethodPost, url, body, headers)
+}
+
+func assertHTTPStatus(t *testing.T, result httpResult, want int) {
+	t.Helper()
+	if result.status != want {
+		t.Fatalf("status = %d, want %d (body %s)", result.status, want, result.body)
+	}
+}
+
+func assertErrorBodyContains(t *testing.T, result httpResult, want ...string) {
+	t.Helper()
+	for _, fragment := range want {
+		if !strings.Contains(result.body, fragment) {
+			t.Errorf("body %q missing %q", result.body, fragment)
+		}
+	}
+}
+
+func assertHitCount(t *testing.T, upstream *fakeUpstream, want int64) {
+	t.Helper()
+	if got := upstream.messagesHit.Load(); got != want {
+		t.Fatalf("upstream messages hits = %d, want %d", got, want)
+	}
+}
+
+func TestServeRuntimeLoopbackZoneTokens(t *testing.T) {
+	upstream, upstreamSrv := newFakeUpstream(t)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, twoZoneLLMConfig("127.0.0.1:0", "personal", upstreamSrv.URL))
+	t.Setenv(osutil.GatewayTokenEnv, "")
+	seedRuntimeState(t, opts,
+		map[string]string{"hf": testProviderSecret, "pers": testProviderSecret},
+		map[string]string{"work": "work-token", "personal": "personal-token"},
+	)
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	noToken := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`, nil)
+	assertHTTPStatus(t, noToken, http.StatusOK)
+	assertHitCount(t, upstream, 1)
+
+	workToken := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer work-token"})
+	assertHTTPStatus(t, workToken, http.StatusOK)
+	assertHitCount(t, upstream, 2)
+
+	personalMismatch := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer personal-token"})
+	assertHTTPStatus(t, personalMismatch, http.StatusForbidden)
+	assertErrorBodyContains(t, personalMismatch, "permission_error", "zone token does not match path zone")
+	assertHitCount(t, upstream, 2)
+
+	bareWork := jsonRequest(t, ts.URL+"/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer work-token"})
+	assertHTTPStatus(t, bareWork, http.StatusOK)
+	assertHitCount(t, upstream, 3)
+
+	barePersonal := jsonRequest(t, ts.URL+"/v1/messages", `{"model":"pers/Smart"}`,
+		map[string]string{"Authorization": "Bearer personal-token"})
+	assertHTTPStatus(t, barePersonal, http.StatusOK)
+	assertHitCount(t, upstream, 4)
+
+	unknown := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer unknown-token"})
+	assertHTTPStatus(t, unknown, http.StatusUnauthorized)
+	assertErrorBodyContains(t, unknown, "authentication_error", "invalid authentication token")
+	assertHitCount(t, upstream, 4)
+
+	apiKey := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"x-api-key": "work-token"})
+	assertHTTPStatus(t, apiKey, http.StatusOK)
+	assertHitCount(t, upstream, 5)
+}
+
+func TestServeRuntimeNonLoopbackGatewayAndZoneTokens(t *testing.T) {
+	upstream, upstreamSrv := newFakeUpstream(t)
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, twoZoneLLMConfig("0.0.0.0:0", "work", upstreamSrv.URL))
+	t.Setenv(osutil.GatewayTokenEnv, "gw-token")
+	seedRuntimeState(t, opts,
+		map[string]string{"hf": testProviderSecret, "pers": testProviderSecret},
+		map[string]string{"work": "work-token", "personal": "personal-token"},
+	)
+	rt, err := buildServeRuntime(t.Context(), opts, "test", "")
+	if err != nil {
+		t.Fatalf("buildServeRuntime: %v", err)
+	}
+	ts := httptest.NewServer(rt.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		if err := rt.Close(); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+
+	noToken := jsonRequest(t, ts.URL+"/v1/messages", `{"model":"hf/Smart"}`, nil)
+	assertHTTPStatus(t, noToken, http.StatusUnauthorized)
+	assertErrorBodyContains(t, noToken, "authentication_error", "authentication required")
+	healthNoToken := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", nil)
+	assertHTTPStatus(t, healthNoToken, http.StatusUnauthorized)
+	assertErrorBodyContains(t, healthNoToken, "authentication_error")
+	assertHitCount(t, upstream, 0)
+
+	gwMessages := jsonRequest(t, ts.URL+"/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer gw-token"})
+	assertHTTPStatus(t, gwMessages, http.StatusOK)
+	assertHitCount(t, upstream, 1)
+
+	gwHealth := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", map[string]string{"Authorization": "Bearer gw-token"})
+	assertHTTPStatus(t, gwHealth, http.StatusOK)
+	gwReady := doRequest(t, http.MethodGet, ts.URL+"/readyz", "", map[string]string{"Authorization": "Bearer gw-token"})
+	assertHTTPStatus(t, gwReady, http.StatusOK)
+	zoneHealth := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", map[string]string{"Authorization": "Bearer work-token"})
+	assertHTTPStatus(t, zoneHealth, http.StatusUnauthorized)
+	assertErrorBodyContains(t, zoneHealth, "authentication_error")
+
+	workZone := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer work-token"})
+	assertHTTPStatus(t, workZone, http.StatusOK)
+	assertHitCount(t, upstream, 2)
+
+	personalMismatch := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer personal-token"})
+	assertHTTPStatus(t, personalMismatch, http.StatusForbidden)
+	assertErrorBodyContains(t, personalMismatch, "permission_error", "zone token does not match path zone")
+	assertHitCount(t, upstream, 2)
+
+	barePersonal := jsonRequest(t, ts.URL+"/v1/messages", `{"model":"pers/Smart"}`,
+		map[string]string{"Authorization": "Bearer personal-token"})
+	assertHTTPStatus(t, barePersonal, http.StatusOK)
+	assertHitCount(t, upstream, 3)
+
+	unknown := jsonRequest(t, ts.URL+"/z/work/v1/messages", `{"model":"hf/Smart"}`,
+		map[string]string{"Authorization": "Bearer unknown-token"})
+	assertHTTPStatus(t, unknown, http.StatusUnauthorized)
+	assertErrorBodyContains(t, unknown, "authentication_error", "invalid authentication token")
+	assertHitCount(t, upstream, 3)
 }
 
 func TestServeBuildRuntimeRejectsCorruptConfig(t *testing.T) {

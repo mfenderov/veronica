@@ -33,13 +33,21 @@ func (e *Engine) Readiness() Readiness {
 	}
 }
 
-func (e *Engine) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (e *Engine) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if apiErr := e.checkHealthAuth(r); apiErr != nil {
+		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
-func (e *Engine) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+func (e *Engine) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if apiErr := e.checkHealthAuth(r); apiErr != nil {
+		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)
+		return
+	}
 	readiness := e.Readiness()
 	status := http.StatusOK
 	if readiness.LLM != "ok" || readiness.DB != "ok" {
@@ -49,4 +57,21 @@ func (e *Engine) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+func (e *Engine) checkHealthAuth(r *http.Request) *apiError {
+	if e.loopback {
+		return nil
+	}
+	cred := extractAuthCredential(r)
+	if cred.malformed {
+		return authenticationError("invalid authentication token")
+	}
+	if cred.value == "" {
+		return authenticationError("authentication required")
+	}
+	if !e.matchesGatewayToken(cred) {
+		return authenticationError("invalid authentication token")
+	}
+	return nil
 }
