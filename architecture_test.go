@@ -70,6 +70,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("llmconfig", "internal/llmconfig").
 			MayOnlyImport("internal/llmdomain"),
 
+		// Anthropic-compatible pass-through provider adapter
+		goarch.Layer("anthropiccompat", "internal/llmprovider/anthropiccompat").
+			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
+
 		// Secret redaction, keystores, key files, and envelope AEAD
 		goarch.Layer("secret", "internal/secret").
 			MayOnlyImport(),
