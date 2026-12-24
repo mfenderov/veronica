@@ -177,8 +177,8 @@ func launchTarget() string {
 
 // resolveExecPath returns the path of the running binary via os.Executable for
 // install-service unit/plist rendering. It is distinct from
-// resolveWorkerExecPath, which resolves os.Args[0] so supervisors spawn workers
-// from their invocation path.
+// supervisor.ResolveWorkerExecPath, which resolves os.Args[0] so supervisors
+// spawn workers from their invocation path.
 func resolveExecPath() string {
 	execPath, err := os.Executable()
 	if err != nil {

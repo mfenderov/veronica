@@ -26,6 +26,7 @@ import (
 	"github.com/mfenderov/veronica/internal/domain"
 	"github.com/mfenderov/veronica/internal/meta"
 	"github.com/mfenderov/veronica/internal/registry"
+	"github.com/mfenderov/veronica/internal/supervisor"
 	"github.com/mfenderov/veronica/internal/transport"
 )
 
@@ -1266,182 +1267,6 @@ func TestMountAllModulesPartialFailure(t *testing.T) {
 	}
 }
 
-func TestMarkInheritedFDsCloseOnExecMarksReadyAndListenerFDs(t *testing.T) {
-	readyR, readyW, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("Pipe failed: %v", err)
-	}
-	defer func() { _ = readyR.Close() }()
-	defer func() { _ = readyW.Close() }()
-	listenerR, listenerW, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("Pipe failed: %v", err)
-	}
-	defer func() { _ = listenerR.Close() }()
-	defer func() { _ = listenerW.Close() }()
-	readyFD := int(readyW.Fd())
-	listenerFD := int(listenerW.Fd())
-	t.Setenv(readyFDEnv, strconv.Itoa(readyFD))
-	t.Setenv(listenerFDEnv, strconv.Itoa(listenerFD))
-	clearFDCloseOnExec(t, readyFD)
-	clearFDCloseOnExec(t, listenerFD)
-
-	markInheritedFDsCloseOnExec()
-
-	if !hasFDCloseOnExec(t, readyFD) {
-		t.Fatalf("ready fd %d does not have FD_CLOEXEC set", readyFD)
-	}
-	if !hasFDCloseOnExec(t, listenerFD) {
-		t.Fatalf("listener fd %d does not have FD_CLOEXEC set", listenerFD)
-	}
-	if _, err := readyW.WriteString("ready\n"); err != nil {
-		t.Fatalf("write ready after close-on-exec: %v", err)
-	}
-	if _, err := listenerW.WriteString("listener\n"); err != nil {
-		t.Fatalf("write listener after close-on-exec: %v", err)
-	}
-	readyBuf := make([]byte, 16)
-	n, err := readyR.Read(readyBuf)
-	if err != nil {
-		t.Fatalf("Read failed: %v", err)
-	}
-	if string(readyBuf[:n]) != "ready\n" {
-		t.Fatalf("ready payload = %q, want %q", readyBuf[:n], "ready\n")
-	}
-	listenerBuf := make([]byte, 16)
-	n, err = listenerR.Read(listenerBuf)
-	if err != nil {
-		t.Fatalf("Read listener marker failed: %v", err)
-	}
-	if string(listenerBuf[:n]) != "listener\n" {
-		t.Fatalf("listener payload = %q, want %q", listenerBuf[:n], "listener\n")
-	}
-}
-
-func TestMarkInheritedFDsCloseOnExecIgnoresInvalidEnv(t *testing.T) {
-	for _, env := range []string{readyFDEnv, listenerFDEnv} {
-		for _, raw := range []string{"", "not-a-number", "2"} {
-			t.Setenv(readyFDEnv, "")
-			t.Setenv(listenerFDEnv, "")
-			t.Setenv(env, raw)
-			markInheritedFDsCloseOnExec()
-		}
-	}
-}
-
-func TestWorkerListenerFallsBackToReusePort(t *testing.T) {
-	t.Setenv(listenerFDEnv, "")
-	ln, err := workerListener("127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("workerListener fallback failed: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	if ln.Addr() == nil {
-		t.Fatal("fallback listener has nil address")
-	}
-}
-
-func TestWorkerListenerRejectsInvalidFDEnv(t *testing.T) {
-	for _, raw := range []string{"not-a-number", "0", "2"} {
-		t.Setenv(listenerFDEnv, raw)
-		_, err := workerListener("127.0.0.1:0")
-		if err == nil || !strings.Contains(err.Error(), listenerFDEnv) {
-			t.Fatalf("workerListener with %s=%q error = %v, want error mentioning %s", listenerFDEnv, raw, err, listenerFDEnv)
-		}
-	}
-}
-
-func TestWorkerListenerUsesInheritedFD(t *testing.T) {
-	original, err := transport.ListenReusePort("127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("ListenReusePort failed: %v", err)
-	}
-	t.Cleanup(func() { _ = original.Close() })
-	tcpLn, ok := original.(*net.TCPListener)
-	if !ok {
-		t.Fatalf("listener type = %T, want *net.TCPListener", original)
-	}
-	file, err := tcpLn.File()
-	if err != nil {
-		t.Fatalf("listener File failed: %v", err)
-	}
-	fd, err := syscall.Dup(int(file.Fd()))
-	_ = file.Close()
-	if err != nil {
-		t.Fatalf("dup listener fd: %v", err)
-	}
-	t.Setenv(listenerFDEnv, strconv.Itoa(fd))
-
-	ln, err := workerListener("127.0.0.1:1")
-	if err != nil {
-		t.Fatalf("workerListener with inherited fd failed: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	if ln.Addr().String() != original.Addr().String() {
-		t.Fatalf("inherited listener addr = %s, want %s", ln.Addr(), original.Addr())
-	}
-}
-
-func clearFDCloseOnExec(t *testing.T, fd int) {
-	t.Helper()
-	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
-	if errno != 0 {
-		t.Fatalf("fcntl F_GETFD fd %d: %v", fd, errno)
-	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, flags&^syscall.FD_CLOEXEC); errno != 0 {
-		t.Fatalf("fcntl F_SETFD fd %d: %v", fd, errno)
-	}
-}
-
-func hasFDCloseOnExec(t *testing.T, fd int) bool {
-	t.Helper()
-	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
-	if errno != 0 {
-		t.Fatalf("fcntl F_GETFD fd %d: %v", fd, errno)
-	}
-	return flags&syscall.FD_CLOEXEC != 0
-}
-
-func TestNotifyReadyWritesToPipe(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("Pipe failed: %v", err)
-	}
-	defer func() { _ = r.Close() }()
-	defer func() { _ = w.Close() }()
-	t.Setenv("VERONICA_READY_FD", strconv.Itoa(int(w.Fd())))
-
-	if err := notifyReady(); err != nil {
-		t.Fatalf("notifyReady failed: %v", err)
-	}
-	buf := make([]byte, 16)
-	n, err := r.Read(buf)
-	if err != nil {
-		t.Fatalf("Read failed: %v", err)
-	}
-	if string(buf[:n]) != "ready\n" {
-		t.Fatalf("ready payload = %q, want %q", buf[:n], "ready\n")
-	}
-}
-
-func TestNotifyReadyNoOpsWithoutEnv(t *testing.T) {
-	t.Setenv("VERONICA_READY_FD", "")
-	if err := notifyReady(); err != nil {
-		t.Fatalf("notifyReady without env failed: %v", err)
-	}
-}
-
-func TestNotifyReadyRejectsInvalidFD(t *testing.T) {
-	for _, raw := range []string{"not-a-number", "0", "2"} {
-		t.Run(raw, func(t *testing.T) {
-			t.Setenv("VERONICA_READY_FD", raw)
-			if err := notifyReady(); err == nil {
-				t.Fatalf("expected error for ready fd %q", raw)
-			}
-		})
-	}
-}
-
 func TestServeCmd_WorkerFlagHidden(t *testing.T) {
 	t.Parallel()
 	cmd := newServeCmd()
@@ -1498,7 +1323,7 @@ func TestServeHTTPNotifiesReadyAndDrainsOnSignal(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	t.Cleanup(func() { _ = w.Close() })
-	t.Setenv(readyFDEnv, strconv.Itoa(int(w.Fd())))
+	t.Setenv(supervisor.ReadyFDEnv, strconv.Itoa(int(w.Fd())))
 	_ = replaceStdinWithPipe(t)
 
 	reg := registry.New()
@@ -1563,13 +1388,6 @@ func TestServeHTTPNotifiesReadyAndDrainsOnSignal(t *testing.T) {
 	}
 }
 
-func TestWatchParentLossNoopsWithoutReadyEnv(t *testing.T) {
-	t.Setenv(readyFDEnv, "")
-	if ch := watchParentLoss(); ch != nil {
-		t.Fatal("expected nil parent-loss channel without ready fd env")
-	}
-}
-
 func TestServeHTTPDrainsWhenSupervisorStdinCloses(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -1577,7 +1395,7 @@ func TestServeHTTPDrainsWhenSupervisorStdinCloses(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	t.Cleanup(func() { _ = w.Close() })
-	t.Setenv(readyFDEnv, strconv.Itoa(int(w.Fd())))
+	t.Setenv(supervisor.ReadyFDEnv, strconv.Itoa(int(w.Fd())))
 	supervisorW := replaceStdinWithPipe(t)
 
 	reg := registry.New()
@@ -1655,7 +1473,7 @@ func TestServeHTTPServesInheritedListenerAndKeepsSharedSocketOpen(t *testing.T) 
 	if err != nil {
 		t.Fatalf("dup listener fd: %v", err)
 	}
-	t.Setenv(listenerFDEnv, strconv.Itoa(fd))
+	t.Setenv(supervisor.ListenerFDEnv, strconv.Itoa(fd))
 
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
@@ -1663,7 +1481,7 @@ func TestServeHTTPServesInheritedListenerAndKeepsSharedSocketOpen(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = readyR.Close() })
 	t.Cleanup(func() { _ = readyW.Close() })
-	t.Setenv(readyFDEnv, strconv.Itoa(int(readyW.Fd())))
+	t.Setenv(supervisor.ReadyFDEnv, strconv.Itoa(int(readyW.Fd())))
 	_ = replaceStdinWithPipe(t)
 
 	reg := registry.New()
@@ -1752,7 +1570,7 @@ func TestServeHTTPServesInheritedListenerAndKeepsSharedSocketOpen(t *testing.T) 
 const initializeRequestPayload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"serve-http-test","version":"1.0.0"}}}`
 
 func TestServeHTTPFailsWhenReadyFDIsInvalid(t *testing.T) {
-	t.Setenv(readyFDEnv, "not-a-number")
+	t.Setenv(supervisor.ReadyFDEnv, "not-a-number")
 
 	reg := registry.New()
 	app := &appContext{
@@ -1763,8 +1581,8 @@ func TestServeHTTPFailsWhenReadyFDIsInvalid(t *testing.T) {
 	defer cancel()
 
 	err := serveHTTP(app, transport.NewUpstreamServer(reg), cancel, make(chan os.Signal, 1))
-	if err == nil || !strings.Contains(err.Error(), readyFDEnv) {
-		t.Fatalf("serveHTTP error = %v, want error mentioning %s", err, readyFDEnv)
+	if err == nil || !strings.Contains(err.Error(), supervisor.ReadyFDEnv) {
+		t.Fatalf("serveHTTP error = %v, want error mentioning %s", err, supervisor.ReadyFDEnv)
 	}
 }
 
@@ -1777,7 +1595,7 @@ func TestServeHTTPFailsWhenListenFailsWithoutReadySignal(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = readyR.Close() })
 	t.Cleanup(func() { _ = readyW.Close() })
-	t.Setenv(readyFDEnv, strconv.Itoa(int(readyW.Fd())))
+	t.Setenv(supervisor.ReadyFDEnv, strconv.Itoa(int(readyW.Fd())))
 
 	reg := registry.New()
 	app := &appContext{

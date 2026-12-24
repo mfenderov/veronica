@@ -6,6 +6,7 @@ import (
 	"os"
 	"syscall"
 
+	"github.com/mfenderov/veronica/internal/supervisor"
 	"github.com/spf13/cobra"
 )
 
@@ -33,18 +34,18 @@ func signalProcess(pid int, sig os.Signal) error {
 }
 
 func runUpgrade(cfgPath string, send func(pid int, sig os.Signal) error, out io.Writer) error {
-	pidPath, err := pidFilePath(cfgPath)
+	pidPath, err := supervisor.PidFilePath(cfgPath, "veronica.pid")
 	if err != nil {
 		return err
 	}
-	held, err := pidLockHeld(pidPath)
+	held, err := supervisor.PidLockHeld(pidPath)
 	if err != nil {
 		return fmt.Errorf("%s (%s): %w", upgradeMigrationHint, pidPath, err)
 	}
 	if !held {
 		return fmt.Errorf("%s (%s)", upgradeMigrationHint, pidPath)
 	}
-	pid, err := readPidFile(pidPath)
+	pid, err := supervisor.ReadPID(pidPath)
 	if err != nil {
 		return fmt.Errorf("supervisor lock is held but pidfile %s is invalid: %w", pidPath, err)
 	}

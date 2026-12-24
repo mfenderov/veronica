@@ -1,4 +1,4 @@
-package main
+package supervisor
 
 import (
 	"context"
@@ -7,19 +7,20 @@ import (
 	"sync"
 )
 
-// connTracker counts HTTP connections that are new or actively serving a
-// request. Drain waits until that count reaches zero before shutting down the
-// HTTP server, so a connection accepted just before handoff still has its
-// request served instead of being closed by http.Server.Shutdown.
-type connTracker struct {
+// ConnTracker counts HTTP connections that are new or actively serving a
+// request. WaitIdle lets the worker drain until that count reaches zero before
+// shutting down the HTTP server, so a connection accepted just before handoff
+// still has its request served instead of being closed by http.Server.Shutdown.
+type ConnTracker struct {
 	mu     sync.Mutex
 	states map[net.Conn]http.ConnState
 	busy   int
 	idle   chan struct{}
 }
 
-func newConnTracker() *connTracker {
-	t := &connTracker{
+// NewConnTracker returns a ConnTracker with no tracked connections.
+func NewConnTracker() *ConnTracker {
+	t := &ConnTracker{
 		states: make(map[net.Conn]http.ConnState),
 		idle:   make(chan struct{}),
 	}
@@ -27,7 +28,8 @@ func newConnTracker() *connTracker {
 	return t
 }
 
-func (t *connTracker) connState(conn net.Conn, state http.ConnState) {
+// ConnState records the HTTP connection state transition.
+func (t *ConnTracker) ConnState(conn net.Conn, state http.ConnState) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	prev, seen := t.states[conn]
@@ -58,7 +60,8 @@ func isBusyConnState(state http.ConnState) bool {
 	return state == http.StateNew || state == http.StateActive
 }
 
-func (t *connTracker) waitIdle(ctx context.Context) error {
+// WaitIdle blocks until no busy connections remain or ctx is done.
+func (t *ConnTracker) WaitIdle(ctx context.Context) error {
 	for {
 		t.mu.Lock()
 		if t.busy == 0 {

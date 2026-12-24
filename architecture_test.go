@@ -30,6 +30,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("httpkit", "internal/httpkit").
 			MayOnlyImport(),
 
+		// Supervisor process management and inherited worker FDs
+		goarch.Layer("supervisor", "internal/supervisor").
+			MayOnlyImport("internal/httpkit"),
+
 		// Transports connect downstream and upstream MCPs
 		goarch.Layer("transport", "internal/transport").
 			MayOnlyImport("internal/domain", "internal/registry", "internal/auth", "internal/httpkit"),

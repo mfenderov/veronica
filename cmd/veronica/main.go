@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,6 +26,7 @@ import (
 	"github.com/mfenderov/veronica/internal/domain"
 	"github.com/mfenderov/veronica/internal/meta"
 	"github.com/mfenderov/veronica/internal/registry"
+	"github.com/mfenderov/veronica/internal/supervisor"
 	"github.com/mfenderov/veronica/internal/transport"
 	"github.com/mfenderov/veronica/internal/tui"
 	"github.com/spf13/cobra"
@@ -35,11 +35,7 @@ import (
 // Version is the current release version of Veronica.
 var Version = "0.1.0"
 
-const (
-	readyFDEnv         = "VERONICA_READY_FD"
-	listenerFDEnv      = "VERONICA_LISTENER_FD"
-	workerDrainTimeout = 10 * time.Second
-)
+const workerDrainTimeout = 10 * time.Second
 
 type downstreamFactory struct {
 	tokenProvider domain.TokenProvider
@@ -50,7 +46,7 @@ func (f *downstreamFactory) CreateClient(ctx context.Context, cfg domain.ModuleC
 }
 
 func main() {
-	markInheritedFDsCloseOnExec()
+	supervisor.MarkInheritedFDsCloseOnExec()
 	rootCmd := newRootCmd()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -206,19 +202,19 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 		return fmt.Errorf("failed to configure gateway handler: %w", err)
 	}
 
-	ln, err := workerListener(app.cfg.Server.Addr)
+	ln, err := supervisor.WorkerListener(app.cfg.Server.Addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", app.cfg.Server.Addr, err)
 	}
 
-	tracker := newConnTracker()
+	tracker := supervisor.NewConnTracker()
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- upstream.ServeListenerWithConnState(ln, handler, tracker.connState)
+		serveErr <- upstream.ServeListenerWithConnState(ln, handler, tracker.ConnState)
 	}()
 
 	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", app.cfg.Server.Addr)
-	if err := notifyReady(); err != nil {
+	if err := supervisor.NotifyReady(); err != nil {
 		_ = upstream.Close()
 		_ = ln.Close()
 		<-serveErr
@@ -230,28 +226,12 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 		return err
 	case <-signals:
 		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr, tracker)
-	case <-watchParentLoss():
+	case <-supervisor.WatchParentLoss():
 		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr, tracker)
 	}
 }
 
-// watchParentLoss watches stdin for EOF when running as a supervised worker.
-// The supervisor holds the write end of the worker's stdin pipe for the worker
-// lifetime, so EOF means the supervisor died and the worker must drain.
-func watchParentLoss() <-chan struct{} {
-	if os.Getenv(readyFDEnv) == "" {
-		return nil
-	}
-	stdin := os.Stdin
-	lost := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(io.Discard, stdin)
-		close(lost)
-	}()
-	return lost
-}
-
-func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error, tracker *connTracker) error {
+func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error, tracker *supervisor.ConnTracker) error {
 	fmt.Println("\n[veronica] Shutting down...")
 	_ = ln.Close()
 	<-serveErr
@@ -259,13 +239,13 @@ func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, canc
 	return nil
 }
 
-func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, tracker *connTracker) {
+func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, tracker *supervisor.ConnTracker) {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), workerDrainTimeout)
 	defer shutdownCancel()
 
 	upstream.CloseSSESessions()
 	if tracker != nil {
-		_ = tracker.waitIdle(shutdownCtx)
+		_ = tracker.WaitIdle(shutdownCtx)
 	}
 	if err := upstream.Shutdown(shutdownCtx); err != nil && !errors.Is(err, net.ErrClosed) {
 		_ = upstream.Close()
@@ -276,77 +256,6 @@ func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel co
 		}
 	}
 	cancel()
-}
-
-// workerListener returns the listening socket the worker serves HTTP on. A
-// supervised worker inherits the supervisor-owned shared socket via
-// VERONICA_LISTENER_FD; direct runs bind their own SO_REUSEPORT listener.
-func workerListener(addr string) (net.Listener, error) {
-	raw := os.Getenv(listenerFDEnv)
-	if raw == "" {
-		return transport.ListenReusePort(addr)
-	}
-	fd, err := strconv.Atoi(raw)
-	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", listenerFDEnv, err)
-	}
-	if fd < 3 {
-		return nil, fmt.Errorf("invalid %s: fd %d must be >= 3", listenerFDEnv, fd)
-	}
-	ln, err := transport.ListenerFromFD(fd)
-	if err != nil {
-		return nil, fmt.Errorf("inherit listener: %w", err)
-	}
-	return ln, nil
-}
-
-// markInheritedFDsCloseOnExec marks the supervisor readiness pipe and listener
-// close-on-exec before the worker mounts modules. Child processes spawned by
-// the worker (for example stdio module servers) must not inherit them, or the
-// supervisor blocks waiting for EOF after the worker exits and module children
-// keep the shared listening socket open past worker exit.
-func markInheritedFDsCloseOnExec() {
-	for _, env := range []string{readyFDEnv, listenerFDEnv} {
-		if fd, ok := inheritedFD(env); ok {
-			syscall.CloseOnExec(fd)
-		}
-	}
-}
-
-func inheritedFD(env string) (int, bool) {
-	raw := os.Getenv(env)
-	if raw == "" {
-		return 0, false
-	}
-	fd, err := strconv.Atoi(raw)
-	if err != nil || fd < 3 {
-		return 0, false
-	}
-	return fd, true
-}
-
-func notifyReady() error {
-	raw := os.Getenv(readyFDEnv)
-	if raw == "" {
-		return nil
-	}
-	fd, err := strconv.Atoi(raw)
-	if err != nil {
-		return fmt.Errorf("invalid %s: %w", readyFDEnv, err)
-	}
-	if fd < 3 {
-		return fmt.Errorf("invalid %s: fd %d must be >= 3", readyFDEnv, fd)
-	}
-	f := os.NewFile(uintptr(fd), "ready-pipe")
-	if f == nil {
-		return fmt.Errorf("invalid ready fd %d", fd)
-	}
-	_, writeErr := f.WriteString("ready\n")
-	closeErr := f.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	return closeErr
 }
 
 func buildGatewayHandler(upstream *transport.UpstreamServer, cfg config.ServerConfig) (http.Handler, error) {

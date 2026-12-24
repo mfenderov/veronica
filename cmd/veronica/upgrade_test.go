@@ -8,17 +8,19 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/mfenderov/veronica/internal/supervisor"
 )
 
 func holdPidLock(t *testing.T, cfgPath string, pid int) {
 	t.Helper()
-	pidPath, err := pidFilePath(cfgPath)
+	pidPath, err := supervisor.PidFilePath(cfgPath, "veronica.pid")
 	if err != nil {
-		t.Fatalf("pidFilePath failed: %v", err)
+		t.Fatalf("PidFilePath failed: %v", err)
 	}
-	lock, err := acquirePidLock(pidPath)
+	lock, err := supervisor.AcquirePidLock(pidPath)
 	if err != nil {
-		t.Fatalf("acquirePidLock failed: %v", err)
+		t.Fatalf("AcquirePidLock failed: %v", err)
 	}
 	t.Cleanup(func() { _ = lock.Release() })
 	if err := lock.WritePID(pid); err != nil {
@@ -62,9 +64,9 @@ func TestRunUpgradeMissingOrStalePidfileReturnsMigrationHint(t *testing.T) {
 	t.Run("stale pidfile without held lock", func(t *testing.T) {
 		t.Parallel()
 		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-		pidPath, err := pidFilePath(cfgPath)
+		pidPath, err := supervisor.PidFilePath(cfgPath, "veronica.pid")
 		if err != nil {
-			t.Fatalf("pidFilePath failed: %v", err)
+			t.Fatalf("PidFilePath failed: %v", err)
 		}
 		if err := os.WriteFile(pidPath, []byte("4242"), 0o600); err != nil {
 			t.Fatalf("WriteFile failed: %v", err)
@@ -74,9 +76,9 @@ func TestRunUpgradeMissingOrStalePidfileReturnsMigrationHint(t *testing.T) {
 	t.Run("pidfile path is a directory", func(t *testing.T) {
 		t.Parallel()
 		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-		pidPath, err := pidFilePath(cfgPath)
+		pidPath, err := supervisor.PidFilePath(cfgPath, "veronica.pid")
 		if err != nil {
-			t.Fatalf("pidFilePath failed: %v", err)
+			t.Fatalf("PidFilePath failed: %v", err)
 		}
 		if err := os.Mkdir(pidPath, 0o700); err != nil {
 			t.Fatalf("Mkdir failed: %v", err)
@@ -109,16 +111,16 @@ func TestRunUpgradeErrors(t *testing.T) {
 	t.Run("invalid pidfile under held lock", func(t *testing.T) {
 		t.Parallel()
 		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-		pidPath, err := pidFilePath(cfgPath)
+		pidPath, err := supervisor.PidFilePath(cfgPath, "veronica.pid")
 		if err != nil {
-			t.Fatalf("pidFilePath failed: %v", err)
+			t.Fatalf("PidFilePath failed: %v", err)
 		}
 		if err := os.WriteFile(pidPath, []byte("not-a-pid"), 0o600); err != nil {
 			t.Fatalf("WriteFile failed: %v", err)
 		}
-		lock, err := acquirePidLock(pidPath)
+		lock, err := supervisor.AcquirePidLock(pidPath)
 		if err != nil {
-			t.Fatalf("acquirePidLock failed: %v", err)
+			t.Fatalf("AcquirePidLock failed: %v", err)
 		}
 		defer func() { _ = lock.Release() }()
 		signaled := false
