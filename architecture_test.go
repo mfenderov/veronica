@@ -65,5 +65,9 @@ func TestArchitecture(t *testing.T) {
 		// Secret redaction, keystores, key files, and envelope AEAD
 		goarch.Layer("secret", "internal/secret").
 			MayOnlyImport(),
+
+		// Encrypted SQLite state store for the Veronica LLM gateway
+		goarch.Layer("llmstore", "internal/llmstore").
+			MayOnlyImport("internal/envclean", "internal/llmdomain", "internal/secret"),
 	)
 }
