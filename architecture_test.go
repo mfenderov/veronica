@@ -66,6 +66,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("llmdomain", "internal/llmdomain").
 			MayOnlyImport(),
 
+		// Strict llm.yaml loader and zone/alias validation
+		goarch.Layer("llmconfig", "internal/llmconfig").
+			MayOnlyImport("internal/llmdomain"),
+
 		// Secret redaction, keystores, key files, and envelope AEAD
 		goarch.Layer("secret", "internal/secret").
 			MayOnlyImport(),
