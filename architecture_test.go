@@ -74,6 +74,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("anthropiccompat", "internal/llmprovider/anthropiccompat").
 			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
 
+		// LLM gateway routing, streaming, request logs, and health
+		goarch.Layer("llmengine", "internal/llmengine").
+			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
+
 		// Secret redaction, keystores, key files, and envelope AEAD
 		goarch.Layer("secret", "internal/secret").
 			MayOnlyImport(),
