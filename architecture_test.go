@@ -90,6 +90,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("llmcontrol", "internal/llmcontrol").
 			MayOnlyImport("internal/llmdomain", "internal/httpkit"),
 
+		// Typed HTTP and SSE client for the control API
+		goarch.Layer("llmclient", "internal/llmclient").
+			MayOnlyImport("internal/llmdomain"),
+
 		// Secret redaction, keystores, key files, and envelope AEAD
 		goarch.Layer("secret", "internal/secret").
 			MayOnlyImport(),
