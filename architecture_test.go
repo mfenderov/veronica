@@ -94,6 +94,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("llmclient", "internal/llmclient").
 			MayOnlyImport("internal/llmdomain"),
 
+		// Bubble Tea dashboard for the Veronica LLM control API
+		goarch.Layer("llmtui", "internal/llmtui").
+			MayOnlyImport("internal/llmdomain"),
+
 		// Secret redaction, keystores, key files, and envelope AEAD
 		goarch.Layer("secret", "internal/secret").
 			MayOnlyImport(),
