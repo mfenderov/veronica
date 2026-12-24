@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/mfenderov/veronica/internal/llmdomain"
@@ -104,15 +105,49 @@ type attemptResult struct {
 	transport      bool
 	callerCanceled bool
 	cancel         context.CancelFunc
+	attemptDone    <-chan struct{}
+	ttft           *ttftTimer
+	streamFailure  *streamPrecommitFailure
 }
 
 func (r *attemptResult) cleanup() {
+	r.stopTTFT()
 	if r.body != nil {
 		discardAndClose(r.body)
 	}
 	if r.cancel != nil {
 		r.cancel()
 	}
+}
+
+func (r *attemptResult) stopTTFT() bool {
+	if r.ttft == nil {
+		return false
+	}
+	stopTTFTTimer(r.ttft, r.attemptDone)
+	fired := r.ttft.fired.Load()
+	r.ttft = nil
+	return fired
+}
+
+func (r *attemptResult) attemptCanceled() bool {
+	if r.attemptDone == nil {
+		return false
+	}
+	select {
+	case <-r.attemptDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *attemptResult) closeBody() {
+	if r.body == nil {
+		return
+	}
+	_ = r.body.Close()
+	r.body = nil
 }
 
 func discardAndClose(body io.ReadCloser) {
@@ -164,8 +199,11 @@ func (e *Engine) runAttempt(ctx context.Context, req *preparedRequest, spec prep
 	attemptCtx, cancel := context.WithCancel(ctx)
 	timer := startTTFTTimer(e.ttftTimeout, cancel)
 	resp, err := spec.provider.Messages(attemptCtx, req.attemptRequest(spec, rec))
-	stopTTFTTimer(timer, attemptCtx)
-	res := &attemptResult{rec: rec, response: resp, cancel: cancel}
+	streamingSuccess := isStreamingSuccess(ctx, resp, err)
+	if !streamingSuccess {
+		stopTTFTTimer(timer, attemptCtx.Done())
+	}
+	res := &attemptResult{rec: rec, response: resp, cancel: cancel, attemptDone: attemptCtx.Done()}
 	if resp != nil {
 		res.body = responseBody(resp)
 	}
@@ -179,23 +217,42 @@ func (e *Engine) runAttempt(ctx context.Context, req *preparedRequest, spec prep
 		res.failure = &llmdomain.FailureInfo{Class: llmdomain.FailureTransient}
 		return res
 	}
+	if streamingSuccess {
+		res.ttft = timer
+		return res
+	}
 	res.failure = resp.Failure
 	return res
 }
 
-func startTTFTTimer(timeout time.Duration, cancel context.CancelFunc) *time.Timer {
+func isStreamingSuccess(ctx context.Context, resp *llmdomain.UpstreamResponse, err error) bool {
+	return ctx.Err() == nil && err == nil && resp != nil && resp.Failure == nil &&
+		isEventStream(resp.Header.Get("Content-Type"))
+}
+
+type ttftTimer struct {
+	timer *time.Timer
+	fired atomic.Bool
+}
+
+func startTTFTTimer(timeout time.Duration, cancel context.CancelFunc) *ttftTimer {
 	if timeout <= 0 {
 		return nil
 	}
-	return time.AfterFunc(timeout, cancel)
+	guard := &ttftTimer{}
+	guard.timer = time.AfterFunc(timeout, func() {
+		guard.fired.Store(true)
+		cancel()
+	})
+	return guard
 }
 
-func stopTTFTTimer(timer *time.Timer, ctx context.Context) {
-	if timer == nil {
+func stopTTFTTimer(timer *ttftTimer, done <-chan struct{}) {
+	if timer == nil || timer.timer == nil {
 		return
 	}
-	if !timer.Stop() {
-		<-ctx.Done()
+	if !timer.timer.Stop() && done != nil {
+		<-done
 	}
 }
 
@@ -206,9 +263,30 @@ func (e *Engine) handleAttempt(w http.ResponseWriter, r *http.Request, req *prep
 		return stepDone
 	}
 	if res.failure == nil {
+		return e.handleSuccessAttempt(w, r, req, spec, digest, state, res, hasFallback)
+	}
+	return e.decideAndHandleFailure(w, r, req, spec, digest, state, res, hasFallback)
+}
+
+func (e *Engine) handleSuccessAttempt(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) stepResult {
+	if !isEventStream(res.response.Header.Get("Content-Type")) {
 		e.writeUpstreamSuccess(w, r, req, res.rec, res.response, res.body)
 		return stepDone
 	}
+	outcome := e.streamResponse(w, r, req, res)
+	if outcome.committed {
+		return stepDone
+	}
+	if outcome.canceled {
+		e.logUnreportedFailure(r.Context(), req, res.rec, statusClientClosed, llmdomain.FailureClientCanceled)
+		return stepDone
+	}
+	res.failure = &llmdomain.FailureInfo{Class: outcome.failure.class}
+	res.streamFailure = outcome.failure
+	return e.decideAndHandleFailure(w, r, req, spec, digest, state, res, hasFallback)
+}
+
+func (e *Engine) decideAndHandleFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, spec preparedTarget, digest string, state *targetState, res *attemptResult, hasFallback bool) stepResult {
 	action := e.decideFailure(r.Context(), req, spec, digest, state, res, hasFallback)
 	if action == actionTerminal {
 		e.writeTerminalFailure(w, r, req, res)
@@ -368,6 +446,10 @@ func (e *Engine) targetBlocked(ctx context.Context, zone llmdomain.Zone, target 
 }
 
 func (e *Engine) logFailureAttempt(ctx context.Context, req *preparedRequest, res *attemptResult) {
+	if res.streamFailure != nil {
+		e.logStreamFailure(ctx, req, res)
+		return
+	}
 	if res.transport {
 		e.logUnreportedFailure(ctx, req, res.rec, http.StatusBadGateway, llmdomain.FailureTransient)
 		return
@@ -375,7 +457,23 @@ func (e *Engine) logFailureAttempt(ctx context.Context, req *preparedRequest, re
 	e.logUpstreamFailure(ctx, req, res.rec, res.response)
 }
 
+func (e *Engine) logStreamFailure(ctx context.Context, req *preparedRequest, res *attemptResult) {
+	durationMs := e.now().Sub(res.rec.started).Milliseconds()
+	entry := e.newLogEntry(req, res.rec, durationMs)
+	entry.StatusCode = http.StatusOK
+	entry.FailureClass = res.failure.Class
+	entry.UpstreamRequestID = upstreamRequestID(res.response.Header)
+	res.streamFailure.usage.applyTo(&entry)
+	e.logAttempt(ctx, entry)
+}
+
 func (e *Engine) writeTerminalFailure(w http.ResponseWriter, r *http.Request, req *preparedRequest, res *attemptResult) {
+	if res.streamFailure != nil {
+		e.logStreamFailure(r.Context(), req, res)
+		status, typ, message := streamTerminalError(res.streamFailure)
+		writeAnthropicError(w, status, typ, message)
+		return
+	}
 	if res.transport {
 		e.handleTransportFailure(w, r, req, res.rec)
 		return

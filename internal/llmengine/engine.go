@@ -43,6 +43,9 @@ type Config struct {
 	MaxBodyBytes        int64
 	TTFTTimeout         time.Duration
 	MaxTransientRetries int
+	IdleTimeout         time.Duration
+	PreambleMaxEvents   int
+	PreambleMaxBytes    int
 	Readiness           func() Readiness
 	ZoneTokens          llmdomain.ZoneTokenStore
 	GatewayToken        string
@@ -64,6 +67,9 @@ type Engine struct {
 	maxBodyBytes        int64
 	ttftTimeout         time.Duration
 	maxTransientRetries int
+	idleTimeout         time.Duration
+	preambleMaxEvents   int
+	preambleMaxBytes    int
 	readinessFn         func() Readiness
 	zoneTokens          llmdomain.ZoneTokenStore
 	gatewayToken        string
@@ -100,6 +106,9 @@ func New(cfg Config) (*Engine, error) {
 		maxBodyBytes:        defaultMaxBodyBytesValue(cfg.MaxBodyBytes),
 		ttftTimeout:         ttftTimeoutOrDefault(cfg.TTFTTimeout),
 		maxTransientRetries: maxTransientRetriesOrDefault(cfg.MaxTransientRetries),
+		idleTimeout:         idleTimeoutOrDefault(cfg.IdleTimeout),
+		preambleMaxEvents:   preambleMaxEventsOrDefault(cfg.PreambleMaxEvents),
+		preambleMaxBytes:    preambleMaxBytesOrDefault(cfg.PreambleMaxBytes),
 		readinessFn:         cfg.Readiness,
 		zoneTokens:          cfg.ZoneTokens,
 		gatewayToken:        cfg.GatewayToken,
@@ -353,22 +362,7 @@ func (e *Engine) writeUpstreamSuccess(w http.ResponseWriter, r *http.Request, re
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Content-Type", contentType)
-	if isEventStream(contentType) {
-		e.streamResponse(w, r, req, rec, body)
-		return
-	}
 	e.writeBufferedResponse(w, r, req, rec, body)
-}
-
-func (e *Engine) streamResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, body io.ReadCloser) {
-	w.WriteHeader(http.StatusOK)
-	result, _ := streamSSE(w, body, rec.started, e.now)
-	durationMs := e.now().Sub(rec.started).Milliseconds()
-	entry := e.newLogEntry(req, rec, durationMs)
-	entry.StatusCode = http.StatusOK
-	entry.TTFTMs = result.ttftMs
-	result.usage.applyTo(&entry)
-	e.logAttempt(r.Context(), entry)
 }
 
 func (e *Engine) writeBufferedResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, rec attemptRecord, body io.ReadCloser) {

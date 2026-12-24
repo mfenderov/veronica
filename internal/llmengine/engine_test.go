@@ -1168,7 +1168,7 @@ func TestMessagesStreamingReadErrorLogsPartial(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, nil)
-	prefix := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":2}}}\n\n"
+	prefix := sseMessageStart + sseContentDelta
 	h.provider.respond = func(context.Context, llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
 		return &llmdomain.UpstreamResponse{
 			StatusCode: http.StatusOK,
@@ -1180,12 +1180,12 @@ func TestMessagesStreamingReadErrorLogsPartial(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", recorder.Code)
 	}
-	if recorder.Body.String() != prefix {
-		t.Errorf("body = %q, want %q", recorder.Body.String(), prefix)
+	if want := prefix + wantStreamErrorFrame; recorder.Body.String() != want {
+		t.Errorf("body = %q, want %q", recorder.Body.String(), want)
 	}
 	entry := h.logs.onlyEntry(t)
-	if entry.StatusCode != http.StatusOK || entry.FailureClass != "" {
-		t.Errorf("log status/class = %d %q, want 200 empty", entry.StatusCode, entry.FailureClass)
+	if entry.StatusCode != http.StatusOK || entry.FailureClass != llmdomain.FailureStreamTruncated {
+		t.Errorf("log status/class = %d %q, want 200 stream_truncated", entry.StatusCode, entry.FailureClass)
 	}
 	assertLogUsage(t, entry, usageStats{inputTokens: 10, cachedInputTokens: 4, cacheWriteTokens: 2, inputSeen: true})
 }

@@ -27,8 +27,14 @@ const testProviderSecret = "hf-token"
 const testSSEBody = `event: message_start
 data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}}
 
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
 event: message_delta
 data: {"type":"message_delta","usage":{"output_tokens":7}}
+
+event: message_stop
+data: {"type":"message_stop"}
 
 `
 
