@@ -264,7 +264,9 @@ func TestMessagesMissingSecretDoesNotDial(t *testing.T) {
 func TestClassifyStatuses(t *testing.T) {
 	t.Parallel()
 
-	futureDate := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+	fixedNow := time.Date(2030, 1, 2, 3, 0, 0, 0, time.UTC)
+	futureDate := fixedNow.Add(time.Hour).Format(http.TimeFormat)
+	pastDate := fixedNow.Add(-time.Hour).Format(http.TimeFormat)
 	cases := []struct {
 		name       string
 		status     int
@@ -273,7 +275,6 @@ func TestClassifyStatuses(t *testing.T) {
 		wantNil    bool
 		wantClass  llmdomain.FailureClass
 		wantRetry  time.Duration
-		wantFuture bool
 	}{
 		{name: "200", status: http.StatusOK, wantNil: true},
 		{name: "400 plain", status: http.StatusBadRequest, body: `{"error":"bad"}`, wantClass: llmdomain.FailureCallerFault},
@@ -281,10 +282,10 @@ func TestClassifyStatuses(t *testing.T) {
 		{name: "401", status: http.StatusUnauthorized, wantClass: llmdomain.FailureAuthInvalid},
 		{name: "403", status: http.StatusForbidden, wantClass: llmdomain.FailureAuthInvalid},
 		{name: "429 seconds", status: http.StatusTooManyRequests, retryAfter: "5", wantClass: llmdomain.FailureRateLimit, wantRetry: 5 * time.Second},
-		{name: "429 http date", status: http.StatusTooManyRequests, retryAfter: futureDate, wantClass: llmdomain.FailureRateLimit, wantFuture: true},
+		{name: "429 http date", status: http.StatusTooManyRequests, retryAfter: futureDate, wantClass: llmdomain.FailureRateLimit, wantRetry: time.Hour},
 		{name: "429 invalid retry after", status: http.StatusTooManyRequests, retryAfter: "soon", wantClass: llmdomain.FailureRateLimit},
 		{name: "429 negative retry after", status: http.StatusTooManyRequests, retryAfter: "-5", wantClass: llmdomain.FailureRateLimit},
-		{name: "429 past http date", status: http.StatusTooManyRequests, retryAfter: "Wed, 21 Oct 2015 07:28:00 GMT", wantClass: llmdomain.FailureRateLimit},
+		{name: "429 past http date", status: http.StatusTooManyRequests, retryAfter: pastDate, wantClass: llmdomain.FailureRateLimit},
 		{name: "408", status: http.StatusRequestTimeout, retryAfter: "2", wantClass: llmdomain.FailureTransient, wantRetry: 2 * time.Second},
 		{name: "500", status: http.StatusInternalServerError, wantClass: llmdomain.FailureTransient},
 		{name: "529", status: 529, retryAfter: "3", wantClass: llmdomain.FailureTransient, wantRetry: 3 * time.Second},
@@ -296,7 +297,7 @@ func TestClassifyStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := classify(tc.status, []byte(tc.body), tc.retryAfter)
+			got := classify(tc.status, []byte(tc.body), tc.retryAfter, fixedNow)
 			if tc.wantNil {
 				if got != nil {
 					t.Fatalf("classify() = %#v, want nil", got)
@@ -308,12 +309,6 @@ func TestClassifyStatuses(t *testing.T) {
 			}
 			if got.Class != tc.wantClass {
 				t.Errorf("classify() class = %q, want %q", got.Class, tc.wantClass)
-			}
-			if tc.wantFuture {
-				if got.RetryAfter <= 0 || got.RetryAfter > time.Hour {
-					t.Errorf("classify() RetryAfter = %v, want 0 < d <= 1h", got.RetryAfter)
-				}
-				return
 			}
 			if got.RetryAfter != tc.wantRetry {
 				t.Errorf("classify() RetryAfter = %v, want %v", got.RetryAfter, tc.wantRetry)
@@ -380,6 +375,52 @@ func TestMessagesUpstream429PassesRetryAfter(t *testing.T) {
 		t.Errorf("response body = %q, want %q", string(body), `{"type":"error"}`)
 	}
 	assertSecretCleared(t, store.lastReturned)
+}
+
+func TestMessagesHTTPDateRetryAfterUsesInjectedClock(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2030, 1, 2, 3, 0, 0, 0, time.UTC)
+	retryAt := fixedNow.Add(45 * time.Second).Format(http.TimeFormat)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", retryAt)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"error"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	store := &fakeSecretStore{secret: []byte("hf-token")}
+	p, err := New(Config{
+		ID:           "hf",
+		Zone:         "work",
+		BaseURL:      srv.URL,
+		SecretKey:    "api_key",
+		SecretStore:  store,
+		StreamClient: srv.Client(),
+		UnaryClient:  srv.Client(),
+		Now:          func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	resp, err := p.Messages(t.Context(), llmdomain.AttemptRequest{
+		Path: "/v1/messages",
+		Body: []byte(`{"model":"Smart"}`),
+	})
+	if err != nil {
+		t.Fatalf("Messages() error = %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.Failure == nil {
+		t.Fatal("Messages() failure = nil, want rate limit failure")
+	}
+	if resp.Failure.Class != llmdomain.FailureRateLimit {
+		t.Errorf("failure class = %q, want %q", resp.Failure.Class, llmdomain.FailureRateLimit)
+	}
+	if resp.Failure.RetryAfter != 45*time.Second {
+		t.Errorf("failure RetryAfter = %v, want 45s", resp.Failure.RetryAfter)
+	}
 }
 
 func TestListModelsAndCountTokens(t *testing.T) {

@@ -182,7 +182,7 @@ func (p *Provider) Messages(ctx context.Context, req llmdomain.AttemptRequest) (
 	if err != nil {
 		return nil, err
 	}
-	return upstreamResponse(resp), nil
+	return p.upstreamResponse(resp), nil
 }
 
 func (p *Provider) authValue(ctx context.Context) (string, error) {
@@ -215,7 +215,7 @@ func missingCredentialResponse(providerID string) *llmdomain.UpstreamResponse {
 	}
 }
 
-func upstreamResponse(resp *http.Response) *llmdomain.UpstreamResponse {
+func (p *Provider) upstreamResponse(resp *http.Response) *llmdomain.UpstreamResponse {
 	header := filterResponseHeaders(resp.Header)
 	if isSuccessStatus(resp.StatusCode) {
 		return &llmdomain.UpstreamResponse{
@@ -230,7 +230,7 @@ func upstreamResponse(resp *http.Response) *llmdomain.UpstreamResponse {
 		StatusCode: resp.StatusCode,
 		Header:     header,
 		Body:       io.NopCloser(bytes.NewReader(limited)),
-		Failure:    classify(resp.StatusCode, limited, resp.Header.Get("Retry-After")),
+		Failure:    classify(resp.StatusCode, limited, resp.Header.Get("Retry-After"), p.now()),
 	}
 }
 
@@ -248,7 +248,7 @@ func isSuccessStatus(status int) bool {
 	return status >= 200 && status < 300
 }
 
-func classify(status int, body []byte, retryAfterHeader string) *llmdomain.FailureInfo {
+func classify(status int, body []byte, retryAfterHeader string, now time.Time) *llmdomain.FailureInfo {
 	if isSuccessStatus(status) {
 		return nil
 	}
@@ -256,7 +256,7 @@ func classify(status int, body []byte, retryAfterHeader string) *llmdomain.Failu
 	if class != llmdomain.FailureRateLimit && class != llmdomain.FailureTransient {
 		return &llmdomain.FailureInfo{Class: class}
 	}
-	return &llmdomain.FailureInfo{Class: class, RetryAfter: parseRetryAfter(retryAfterHeader)}
+	return &llmdomain.FailureInfo{Class: class, RetryAfter: parseRetryAfter(retryAfterHeader, now)}
 }
 
 func failureClass(status int, body []byte) llmdomain.FailureClass {
@@ -279,7 +279,7 @@ func isTransientStatus(status int) bool {
 	return status == http.StatusRequestTimeout || status >= http.StatusInternalServerError
 }
 
-func parseRetryAfter(value string) time.Duration {
+func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
@@ -294,7 +294,7 @@ func parseRetryAfter(value string) time.Duration {
 	if err != nil {
 		return 0
 	}
-	delay := time.Until(deadline)
+	delay := deadline.Sub(now)
 	if delay < 0 {
 		return 0
 	}
