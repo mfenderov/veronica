@@ -20,7 +20,11 @@ func TestArchitecture(t *testing.T) {
 
 		// Auth manages credentials and tokens
 		goarch.Layer("auth", "internal/auth").
-			MayOnlyImport("internal/domain"),
+			MayOnlyImport("internal/domain", "internal/osutil"),
+
+		// Shared OS helpers for gateway token loading and browser launch
+		goarch.Layer("osutil", "internal/osutil").
+			MayOnlyImport(),
 
 		// Meta-tools interact with domain, registry, and auth
 		goarch.Layer("meta", "internal/meta").
