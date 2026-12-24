@@ -41,5 +41,9 @@ func TestArchitecture(t *testing.T) {
 		// TUI presentation layer
 		goarch.Layer("tui", "internal/tui").
 			MayOnlyImport("internal/domain"),
+
+		// Environment sanitization for modernc libc
+		goarch.Layer("envclean", "internal/envclean").
+			MayOnlyImport(),
 	)
 }
