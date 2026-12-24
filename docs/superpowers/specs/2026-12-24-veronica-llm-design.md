@@ -39,7 +39,7 @@ Two local repos on this machine were also inspected on `2026-12-24` to ground pr
 - **v1 providers:** HelloFresh AI Model Router (`anthropiccompat`), OpenCode Go (`opencodego`), and GitHub Copilot Claude native `/v1/messages` (`githubcopilot`).
 - **Modular packaging (`darwin` + `linux`):** one repo builds `veronica-mcp`, `veronica-llm`, and unified `veronica`, sharing the zero-downtime `SIGUSR2` supervisor and UI conventions.
 - **Attachable control API:** authenticated loopback HTTP/SSE API (`/control/v1/...`) driving `veronica-llm tui` and reusable by a future Web UI.
-- **Small, pure-Go codebase:** Go `1.26.1`, zero Python, zero CGO, zero vendor LLM SDKs, `CRAP <= 10` on every non-test function.
+- **Small, pure-Go codebase:** Go `1.27.5`, zero Python, zero CGO, zero vendor LLM SDKs, `CRAP <= 10` on every non-test function.
 
 ### Non-Goals (v1)
 
@@ -89,12 +89,12 @@ Use these exact terms across the spec, code, and docs:
 
 ### Existing repository constraints (`AGENTS.md`, `go.mod`, `.golangci.yml`, `.goreleaser.yml`)
 
-- Go `1.26.1`, module `github.com/mfenderov/veronica`.
+- Go `1.27.5`, module `github.com/mfenderov/veronica`.
 - `make test`: `go test -v -race -shuffle=on ./...`.
 - `make crap`: `CRAP <= 10` for every non-test function (requires branch coverage).
 - `make lint`: `golangci-lint/v2` (`forbidigo` enforces `t.Context()`, `t.TempDir()`, `t.Setenv()`, `t.Chdir()`, no `fmt.Print*`, no `time.Sleep` in `*_test.go`).
 - `make tidy`: `go mod tidy --diff` must be empty.
-- `.goreleaser.yml` builds `[darwin, linux]` (`amd64`/`arm64`). Zero CGO keeps cross-compilation simple; new dependency compatibility with Go `1.26.1` (`modernc.org/sqlite` + matching `modernc.org/libc`, `golang.org/x/crypto`, `lds.li/keychain`, `zalando/go-keyring`) is **unverified until Slice 1 `go get` + CI**.
+- `.goreleaser.yml` builds `[darwin, linux]` (`amd64`/`arm64`). Zero CGO keeps cross-compilation simple; new dependency compatibility with Go `1.27.5` (`modernc.org/sqlite` + matching `modernc.org/libc`, `golang.org/x/crypto`, `lds.li/keychain`, `zalando/go-keyring`) is **unverified until Slice 1 `go get` + CI**.
 
 ### Six preparatory seams (Slice 0 — zero behavior change to `veronica-mcp`)
 

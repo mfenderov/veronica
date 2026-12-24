@@ -2,6 +2,7 @@ package transport_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -205,7 +206,10 @@ func TestListenReusePortClosingOneLeavesOtherServing(t *testing.T) {
 		t.Fatalf("close first listener: %v", err)
 	}
 	select {
-	case <-firstErr:
+	case err := <-firstErr:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("first server Serve error = %v, want net.ErrClosed", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("first server did not stop after listener close")
 	}
@@ -236,7 +240,10 @@ func TestListenReusePortClosingOneLeavesOtherServing(t *testing.T) {
 		t.Fatalf("second server Shutdown failed: %v", err)
 	}
 	select {
-	case <-secondErr:
+	case err := <-secondErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("second server Serve error = %v, want http.ErrServerClosed", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("second server did not stop after Shutdown")
 	}

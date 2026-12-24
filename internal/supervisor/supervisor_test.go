@@ -912,7 +912,14 @@ func TestSupervisorLoopFailedUpgradeKeepsOldWorker(t *testing.T) {
 		t.Fatal("old worker was not signaled on shutdown")
 	}
 	close(oldWorker.exited)
-	<-done
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runSupervisorLoop returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("supervisor loop did not finish")
+	}
 }
 
 func TestSupervisorLoopRestartsCrashedWorker(t *testing.T) {

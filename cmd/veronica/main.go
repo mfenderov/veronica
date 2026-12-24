@@ -217,7 +217,9 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 	if err := supervisor.NotifyReady(); err != nil {
 		_ = upstream.Close()
 		_ = ln.Close()
-		<-serveErr
+		if serveErr := <-serveErr; serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+			return errors.Join(fmt.Errorf("failed to signal readiness: %w", err), serveErr)
+		}
 		return fmt.Errorf("failed to signal readiness: %w", err)
 	}
 
@@ -234,8 +236,11 @@ func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel conte
 func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error, tracker *supervisor.ConnTracker) error {
 	fmt.Println("\n[veronica] Shutting down...")
 	_ = ln.Close()
-	<-serveErr
+	err := <-serveErr
 	drainGateway(app, upstream, cancel, tracker)
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
 	return nil
 }
 

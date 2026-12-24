@@ -148,7 +148,10 @@ func (p *supervisorProcess) cleanup() {
 		ch := p.startWaiting()
 		timer := time.NewTimer(5 * time.Second)
 		select {
-		case <-ch:
+		case err := <-ch:
+			if err == nil {
+				p.t.Log("supervisor exited cleanly during cleanup")
+			}
 		case <-timer.C:
 		}
 		timer.Stop()

@@ -6,13 +6,13 @@
 
 **Architecture:** Plan 1 of 6 for the `veronica-llm` spec (`Slice 0` seams + `Slice 1` secrets/store). Everything uses stdlib `net/http`, `modernc.org/sqlite` isolated to `internal/llmstore`, envelope AEAD (`XChaCha20-Poly1305`) with a cross-platform `KeyStore`, and kept-strict YAML/DB boundaries without touching `config.yaml`, `auth.json`, or the live `:9090` MCP daemon.
 
-**Tech Stack:** Go `1.26.1` (local toolchain `1.27.5` works), `modernc.org/sqlite` + `modernc.org/libc`, `golang.org/x/crypto/chacha20poly1305`, `golang.org/x/term`, `lds.li/keychain` (darwin), `zalando/go-keyring` (linux + darwin opt-in), `gopkg.in/yaml.v3`, `spf13/cobra`, `golang.org/x/tools/go/packages` (test-only guard).
+**Tech Stack:** Go `1.27.5`, `modernc.org/sqlite` + `modernc.org/libc`, `golang.org/x/crypto/chacha20poly1305`, `golang.org/x/term`, `lds.li/keychain` (darwin), `zalando/go-keyring` (linux + darwin opt-in), `gopkg.in/yaml.v3`, `spf13/cobra`, `golang.org/x/tools/go/packages` (test-only guard).
 
 **Spec:** `/Users/mark.fenderov/dev/private/veronica/docs/superpowers/specs/2026-12-24-veronica-llm-design.md`
 
 ## Global Constraints
 
-- Go `1.26.1` in `go.mod`; zero Python; zero CGO; zero vendor LLM SDKs.
+- Go `1.27.5` in `go.mod`; zero Python; zero CGO; zero vendor LLM SDKs.
 - `make test` (`go test -v -race -shuffle=on ./...`), `make crap` (`CRAP <= 10` on every non-test function), `make lint`, `make tidy` (`go mod tidy --diff` empty) must pass after every task.
 - Tests follow `.golangci.yml`: `t.Context()`, `t.TempDir()`, `t.Setenv()`, `t.Chdir()`, no `time.Sleep`, no `fmt.Print*`, fake clocks/injected URLs instead of globals.
 - `veronica-mcp` behavior and files (`config.yaml`, `auth.json`, `veronica.pid`, `:9090`, fd 3/4 contract) stay untouched; no live `:9090` daemon restarts.
