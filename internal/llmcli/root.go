@@ -81,10 +81,3 @@ func openStore(ctx context.Context, opts globalOptions) (*llmstore.Store, error)
 	}
 	return store, nil
 }
-
-func closeStore(store *llmstore.Store) error {
-	if err := store.Close(); err != nil {
-		return fmt.Errorf("close database: %w", err)
-	}
-	return nil
-}

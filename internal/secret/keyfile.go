@@ -54,12 +54,12 @@ func validateKeyFile(f *os.File, path string) error {
 }
 
 func readKeyBytes(r io.Reader, path string) ([]byte, error) {
-	key, err := io.ReadAll(io.LimitReader(r, keySize+1))
+	key, err := io.ReadAll(io.LimitReader(r, KeySize+1))
 	if err != nil {
 		return nil, fmt.Errorf("secret: read key file %q: %w", path, err)
 	}
-	if len(key) != keySize {
-		return nil, fmt.Errorf("secret: key file %q has %d bytes, want %d", path, len(key), keySize)
+	if len(key) != KeySize {
+		return nil, fmt.Errorf("secret: key file %q has %d bytes, want %d", path, len(key), KeySize)
 	}
 	return key, nil
 }

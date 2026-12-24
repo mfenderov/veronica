@@ -11,8 +11,9 @@ import (
 
 const (
 	dekFormatVersion uint32 = 1
-	keySize                 = 32
-	dekAADPrefix            = "veronica-llm:dek:v1:"
+	// KeySize is the required length in bytes for KEKs and DEKs.
+	KeySize      = 32
+	dekAADPrefix = "veronica-llm:dek:v1:"
 )
 
 // WrappedDEK is a data-encryption key encrypted by the master KEK.
@@ -29,8 +30,8 @@ func WrapDEK(kek, dek []byte, keyID string) (WrappedDEK, error) {
 	if err != nil {
 		return WrappedDEK{}, fmt.Errorf("secret: wrap dek: %w", err)
 	}
-	if len(dek) != keySize {
-		return WrappedDEK{}, fmt.Errorf("secret: wrap dek: dek must be %d bytes, got %d", keySize, len(dek))
+	if len(dek) != KeySize {
+		return WrappedDEK{}, fmt.Errorf("secret: wrap dek: dek must be %d bytes, got %d", KeySize, len(dek))
 	}
 	wrapped, err := sealPayload(aead, dek, dekAAD(keyID))
 	if err != nil {
@@ -53,8 +54,8 @@ func UnwrapDEK(kek []byte, wrapped WrappedDEK) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("secret: unwrap dek: %w", err)
 	}
-	if len(dek) != keySize {
-		return nil, fmt.Errorf("secret: unwrap dek: got %d-byte dek, want %d", len(dek), keySize)
+	if len(dek) != KeySize {
+		return nil, fmt.Errorf("secret: unwrap dek: got %d-byte dek, want %d", len(dek), KeySize)
 	}
 	return dek, nil
 }

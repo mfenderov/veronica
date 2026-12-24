@@ -19,6 +19,8 @@ import (
 
 const keystoreProbeKey = "kek"
 
+const secretSetFlagError = "secret set parses no flags; provide the secret on stdin"
+
 func newSecretCmd(opts *globalOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "secret",
@@ -34,7 +36,7 @@ func newSecretCmd(opts *globalOptions) *cobra.Command {
 }
 
 func newSecretSetCmd(opts *globalOptions) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "set <provider> <key_name>",
 		Short: "Store an encrypted secret (reads the value from stdin)",
 		Args:  cobra.ExactArgs(2),
@@ -42,6 +44,10 @@ func newSecretSetCmd(opts *globalOptions) *cobra.Command {
 			return runSecretSet(cmd, *opts, args[0], args[1])
 		},
 	}
+	cmd.SetFlagErrorFunc(func(*cobra.Command, error) error {
+		return errors.New(secretSetFlagError)
+	})
+	return cmd
 }
 
 func newSecretListCmd(opts *globalOptions) *cobra.Command {
@@ -195,37 +201,86 @@ func runSecretResetDB(cmd *cobra.Command, opts globalOptions) error {
 	if err := preflightKeyStore(cmd.Context(), opts, ks); err != nil {
 		return err
 	}
-	if err := backupDatabase(paths.DB); err != nil {
-		return err
-	}
-	if err := removeDatabaseFiles(paths.DB); err != nil {
-		return err
-	}
-	store, err := llmstore.Open(cmd.Context(), llmstore.Options{Path: paths.DB, KeyStore: ks})
+	return resetDatabase(cmd.Context(), paths.DB, ks)
+}
+
+func resetDatabase(ctx context.Context, dbPath string, ks secret.KeyStore) error {
+	freshPath, err := prepareFreshDatabase(ctx, dbPath, ks)
 	if err != nil {
-		return fmt.Errorf("create fresh database %s: %w", paths.DB, err)
+		return err
 	}
-	return closeStore(store)
+	if err := installFreshDatabase(dbPath, freshPath); err != nil {
+		_ = removeDatabaseFiles(freshPath)
+		return err
+	}
+	return removeDatabaseFiles(freshPath)
+}
+
+func prepareFreshDatabase(ctx context.Context, dbPath string, ks secret.KeyStore) (string, error) {
+	freshPath := dbPath + ".fresh"
+	if err := removeFreshFiles(freshPath); err != nil {
+		return "", err
+	}
+	if err := createFreshDatabase(ctx, freshPath, ks); err != nil {
+		_ = removeDatabaseFiles(freshPath)
+		return "", err
+	}
+	return freshPath, nil
+}
+
+func createFreshDatabase(ctx context.Context, path string, ks secret.KeyStore) error {
+	store, err := llmstore.Open(ctx, llmstore.Options{Path: path, KeyStore: ks})
+	if err != nil {
+		return fmt.Errorf("create fresh database %s: %w", path, err)
+	}
+	if err := store.Close(); err != nil {
+		return fmt.Errorf("close fresh database %s: %w", path, err)
+	}
+	return nil
+}
+
+func installFreshDatabase(dbPath, freshPath string) error {
+	if err := backupDatabase(dbPath); err != nil {
+		return err
+	}
+	if err := removeDatabaseFiles(dbPath); err != nil {
+		return err
+	}
+	if err := os.Rename(freshPath, dbPath); err != nil {
+		return fmt.Errorf("reset-db: install fresh database: %w", err)
+	}
+	return nil
 }
 
 func preflightKeyStore(ctx context.Context, opts globalOptions, ks secret.KeyStore) error {
 	if usesKeyFile(opts) {
-		key, err := secret.ReadKeyFile(opts.keyFile)
-		if err != nil {
-			return fmt.Errorf("preflight keystore: %w", err)
-		}
-		clear(key)
-		return nil
+		return validateKeyFileKey(opts.keyFile)
 	}
+	return probeOSKeyStore(ctx, ks)
+}
+
+func validateKeyFileKey(path string) error {
+	key, err := secret.ReadKeyFile(path)
+	if err != nil {
+		return fmt.Errorf("preflight keystore: %w", err)
+	}
+	clear(key)
+	return nil
+}
+
+func probeOSKeyStore(ctx context.Context, ks secret.KeyStore) error {
 	key, err := ks.Get(ctx, keystoreProbeKey)
-	if err == nil {
-		clear(key)
-		return nil
-	}
 	if errors.Is(err, secret.ErrKeyNotFound) {
 		return nil
 	}
-	return fmt.Errorf("preflight keystore: %w", err)
+	if err != nil {
+		return fmt.Errorf("preflight keystore: %w", err)
+	}
+	defer clear(key)
+	if len(key) != secret.KeySize {
+		return fmt.Errorf("preflight keystore: %s key is %d bytes, want %d", keystoreProbeKey, len(key), secret.KeySize)
+	}
+	return nil
 }
 
 func usesKeyFile(opts globalOptions) bool {
@@ -233,15 +288,44 @@ func usesKeyFile(opts globalOptions) bool {
 }
 
 func backupDatabase(dbPath string) error {
-	src, err := os.Open(dbPath)
-	if errors.Is(err, os.ErrNotExist) {
+	backedUp, err := backupFile(dbPath, dbPath+".bak")
+	if err != nil || !backedUp {
+		return err
+	}
+	return backupWAL(dbPath)
+}
+
+func backupWAL(dbPath string) error {
+	backedUp, err := backupFile(dbPath+"-wal", dbPath+".bak-wal")
+	if err != nil {
+		return err
+	}
+	if backedUp {
 		return nil
 	}
+	return removeIfExists(dbPath + ".bak-wal")
+}
+
+func backupFile(srcPath, dstPath string) (bool, error) {
+	src, err := os.Open(srcPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return fmt.Errorf("reset-db: open existing database: %w", err)
+		return false, fmt.Errorf("reset-db: open %s: %w", srcPath, err)
 	}
 	defer func() { _ = src.Close() }()
-	return copyAtomic(src, dbPath+".bak")
+	if err := copyAtomic(src, dstPath); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reset-db: remove %s: %w", path, err)
+	}
+	return nil
 }
 
 func copyAtomic(src io.Reader, dstPath string) error {
@@ -290,10 +374,37 @@ func writeAndSync(tmp *os.File, src io.Reader) error {
 }
 
 func removeDatabaseFiles(dbPath string) error {
-	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("reset-db: remove %s: %w", path, err)
+	for _, path := range databaseFiles(dbPath) {
+		if err := removeIfExists(path); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func removeFreshFiles(freshPath string) error {
+	for _, path := range databaseFiles(freshPath) {
+		if err := removeFreshFile(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeFreshFile(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reset-db: inspect %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("reset-db: %s is not a regular file", path)
+	}
+	return removeIfExists(path)
+}
+
+func databaseFiles(dbPath string) []string {
+	return []string{dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"}
 }

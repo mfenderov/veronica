@@ -99,7 +99,7 @@ func TestKeyFileStoreReadOnlyAndMissing(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "kek.bin")
-	key := make([]byte, keySize)
+	key := make([]byte, KeySize)
 	for i := range key {
 		key[i] = byte(i)
 	}

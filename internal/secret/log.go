@@ -5,13 +5,23 @@ import (
 	"strings"
 )
 
-// RedactAttr replaces slog attributes whose keys name credentials with the
-// redaction marker. It is intended for slog.HandlerOptions.ReplaceAttr.
-func RedactAttr(_ []string, a slog.Attr) slog.Attr {
-	if isSecretLogKey(a.Key) {
+// RedactAttr replaces slog attributes whose keys name credentials, or that
+// live under a group whose name names credentials, with the redaction marker.
+// It is intended for slog.HandlerOptions.ReplaceAttr.
+func RedactAttr(groups []string, a slog.Attr) slog.Attr {
+	if isSecretLogKey(a.Key) || hasSecretLogGroup(groups) {
 		return slog.String(a.Key, redacted)
 	}
 	return a
+}
+
+func hasSecretLogGroup(groups []string) bool {
+	for _, group := range groups {
+		if isSecretLogKey(group) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSecretLogKey(key string) bool {

@@ -126,6 +126,29 @@ func TestSecretSetRejectsArgSecret(t *testing.T) {
 	}
 }
 
+func TestSecretSetRejectsFlagLikeSecretWithoutEcho(t *testing.T) {
+	t.Parallel()
+	tokens := []string{"-sk-supersecret-123", "--sk-supersecret-123", "--sk-supersecret-123=value"}
+	for _, token := range tokens {
+		t.Run(token, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			out, err := runCLI(t, dir, "", "secret", "set", "p", "k", token, "--config-dir", dir)
+			if err == nil {
+				t.Fatalf("secret set %q succeeded: %q", token, out)
+			}
+			if !strings.Contains(err.Error(), "secret set parses no flags") {
+				t.Fatalf("error = %q, want fixed token-free flag error", err)
+			}
+			for _, forbidden := range []string{"supersecret", "sk-supersecret"} {
+				if strings.Contains(out, forbidden) || strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("secret token leaked for %q: out=%q err=%v", token, out, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSecretResetDBRequiresConfirmAndBacksUp(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -235,6 +258,61 @@ func snapshotFile(t *testing.T, path string) fileSnapshot {
 	return fileSnapshot{content: content, mode: info.Mode().Perm(), modTime: info.ModTime()}
 }
 
+func assertSnapshotsEqual(t *testing.T, snapshots map[string]fileSnapshot) {
+	t.Helper()
+	for path, want := range snapshots {
+		got := snapshotFile(t, path)
+		if !bytes.Equal(got.content, want.content) {
+			t.Fatalf("%s content = %q, want %q", path, got.content, want.content)
+		}
+		if got.mode != want.mode {
+			t.Fatalf("%s mode = %o, want %o", path, got.mode, want.mode)
+		}
+		if !got.modTime.Equal(want.modTime) {
+			t.Fatalf("%s mtime = %v, want %v", path, got.modTime, want.modTime)
+		}
+	}
+}
+
+func assertFileContentMode(t *testing.T, path, wantContent string, wantMode os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if info.Mode().Perm() != wantMode {
+		t.Fatalf("%s mode = %o, want %o", path, info.Mode().Perm(), wantMode)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if string(content) != wantContent {
+		t.Fatalf("%s content = %q, want %q", path, content, wantContent)
+	}
+}
+
+func assertNoFreshFiles(t *testing.T, dbPath string) {
+	t.Helper()
+	matches, err := filepath.Glob(dbPath + ".fresh*")
+	if err != nil {
+		t.Fatalf("glob fresh files: %v", err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("leftover fresh files: %v", matches)
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod %s: %v", path, err)
+	}
+}
+
 func setupResetDBFixture(t *testing.T, dir string) map[string]fileSnapshot {
 	t.Helper()
 	paths, err := PathsForDir(dir)
@@ -242,25 +320,19 @@ func setupResetDBFixture(t *testing.T, dir string) map[string]fileSnapshot {
 		t.Fatal(err)
 	}
 	modTime := time.Unix(1_700_000_000, 0).UTC()
-	files := map[string]string{
-		paths.DB:              "corrupt-db",
-		paths.DB + "-wal":     "wal-data",
-		paths.DB + "-shm":     "shm-data",
-		paths.DB + "-journal": "journal-data",
-		paths.DB + ".bak":     "old-backup",
+	files := map[string]struct {
+		content string
+		mode    os.FileMode
+	}{
+		paths.DB:              {"corrupt-db", 0o600},
+		paths.DB + "-wal":     {"wal-data", 0o600},
+		paths.DB + "-shm":     {"shm-data", 0o600},
+		paths.DB + "-journal": {"journal-data", 0o600},
+		paths.DB + ".bak":     {"old-backup", 0o640},
 	}
 	snapshots := make(map[string]fileSnapshot, len(files))
-	for path, content := range files {
-		mode := os.FileMode(0o600)
-		if strings.HasSuffix(path, ".bak") {
-			mode = 0o640
-		}
-		if err := os.WriteFile(path, []byte(content), mode); err != nil {
-			t.Fatalf("write %s: %v", path, err)
-		}
-		if err := os.Chmod(path, mode); err != nil {
-			t.Fatalf("chmod %s: %v", path, err)
-		}
+	for path, file := range files {
+		writeTestFile(t, path, file.content, file.mode)
 		if err := os.Chtimes(path, modTime, modTime); err != nil {
 			t.Fatalf("chtimes %s: %v", path, err)
 		}
@@ -319,20 +391,123 @@ func TestSecretResetDBPreflightLeavesFilesUntouched(t *testing.T) {
 			if strings.Contains(out, "database reset") {
 				t.Fatalf("reset-db printed success output: %q", out)
 			}
-			for path, want := range before {
-				got := snapshotFile(t, path)
-				if !bytes.Equal(got.content, want.content) {
-					t.Fatalf("%s content = %q, want %q", path, got.content, want.content)
-				}
-				if got.mode != want.mode {
-					t.Fatalf("%s mode = %o, want %o", path, got.mode, want.mode)
-				}
-				if !got.modTime.Equal(want.modTime) {
-					t.Fatalf("%s mtime = %v, want %v", path, got.modTime, want.modTime)
-				}
-			}
+			assertSnapshotsEqual(t, before)
 			assertNoBackupTemps(t, dir)
 		})
+	}
+}
+
+func TestSecretResetDBFreshFailureLeavesOriginalUntouched(t *testing.T) {
+	t.Parallel()
+	t.Run("fresh path is not a regular file", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		paths, err := PathsForDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := setupResetDBFixture(t, dir)
+		if err := os.Mkdir(paths.DB+".fresh", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCLI(t, dir, "", "secret", "reset-db", "--confirm-delete", "--config-dir", dir)
+		if err == nil {
+			t.Fatalf("reset-db with directory at fresh path succeeded: %q", out)
+		}
+		if strings.Contains(out, "database reset") {
+			t.Fatalf("reset-db printed success output: %q", out)
+		}
+		assertSnapshotsEqual(t, before)
+		assertNoBackupTemps(t, dir)
+	})
+	t.Run("fresh database open failure", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		paths, err := PathsForDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := setupResetDBFixture(t, dir)
+		ks := &stubKeyStore{getValue: []byte("short-kek")}
+		if err := resetDatabase(t.Context(), paths.DB, ks); err == nil {
+			t.Fatal("resetDatabase with invalid kek succeeded")
+		}
+		assertSnapshotsEqual(t, before)
+		assertNoFreshFiles(t, paths.DB)
+		assertNoBackupTemps(t, dir)
+	})
+}
+
+func TestSecretResetDBBacksUpWAL(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, paths.DB, "db-content", 0o600)
+	writeTestFile(t, paths.DB+"-wal", "wal-content", 0o600)
+	writeTestFile(t, paths.DB+".bak", "old-backup", 0o640)
+	writeTestFile(t, paths.DB+".bak-wal", "old-wal-backup", 0o640)
+	out, err := runCLI(t, dir, "", "secret", "reset-db", "--confirm-delete", "--config-dir", dir)
+	if err != nil {
+		t.Fatalf("reset-db: %v (%s)", err, out)
+	}
+	assertFileContentMode(t, paths.DB+".bak", "db-content", 0o600)
+	assertFileContentMode(t, paths.DB+".bak-wal", "wal-content", 0o600)
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, statErr := os.Stat(paths.DB + suffix); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("sidecar %s still exists: %v", suffix, statErr)
+		}
+	}
+	if info, statErr := os.Stat(paths.DB); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("fresh db stat = %v, %v", info, statErr)
+	}
+	assertNoFreshFiles(t, paths.DB)
+	assertNoBackupTemps(t, dir)
+}
+
+func TestSecretResetDBRemovesStaleWALBackup(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, paths.DB, "db-content", 0o600)
+	writeTestFile(t, paths.DB+".bak", "old-backup", 0o640)
+	writeTestFile(t, paths.DB+".bak-wal", "stale-wal-backup", 0o600)
+	out, err := runCLI(t, dir, "", "secret", "reset-db", "--confirm-delete", "--config-dir", dir)
+	if err != nil {
+		t.Fatalf("reset-db: %v (%s)", err, out)
+	}
+	assertFileContentMode(t, paths.DB+".bak", "db-content", 0o600)
+	if _, statErr := os.Stat(paths.DB + ".bak-wal"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("stale WAL backup still exists: %v", statErr)
+	}
+	assertNoFreshFiles(t, paths.DB)
+}
+
+func TestRemoveFreshFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "llm.db")
+	freshPath := dbPath + ".fresh"
+	for _, path := range databaseFiles(freshPath) {
+		writeTestFile(t, path, "stale", 0o600)
+	}
+	if err := removeFreshFiles(freshPath); err != nil {
+		t.Fatalf("removeFreshFiles: %v", err)
+	}
+	assertNoFreshFiles(t, dbPath)
+	if err := removeFreshFiles(freshPath); err != nil {
+		t.Fatalf("removeFreshFiles absent: %v", err)
+	}
+	if err := os.Mkdir(freshPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeFreshFiles(freshPath); err == nil {
+		t.Fatal("removeFreshFiles accepted directory")
 	}
 }
 
@@ -368,9 +543,25 @@ func TestPreflightKeyStore(t *testing.T) {
 	})
 	t.Run("existing key succeeds", func(t *testing.T) {
 		t.Parallel()
-		ks := &stubKeyStore{getValue: []byte("kek-bytes")}
+		ks := &stubKeyStore{getValue: bytes.Repeat([]byte{1}, secret.KeySize)}
 		if err := preflightKeyStore(t.Context(), globalOptions{}, ks); err != nil {
 			t.Fatalf("preflightKeyStore = %v, want nil", err)
+		}
+	})
+	t.Run("wrong length key fails", func(t *testing.T) {
+		t.Parallel()
+		for _, length := range []int{0, 1, secret.KeySize - 1, secret.KeySize + 1} {
+			ks := &stubKeyStore{getValue: bytes.Repeat([]byte{1}, length)}
+			err := preflightKeyStore(t.Context(), globalOptions{}, ks)
+			if err == nil {
+				t.Fatalf("preflightKeyStore accepted %d-byte key", length)
+			}
+			if !ks.getCalled {
+				t.Fatal("keystore probe not attempted")
+			}
+			if !strings.Contains(err.Error(), "want 32") {
+				t.Fatalf("error = %q, want length error", err)
+			}
 		}
 	})
 	t.Run("unavailable keystore errors", func(t *testing.T) {

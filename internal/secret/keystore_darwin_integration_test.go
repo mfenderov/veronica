@@ -28,7 +28,7 @@ func TestDarwinKeychainIntegration(t *testing.T) {
 	if _, err := ks.Get(ctx, cfg.Name); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("Get missing = %v, want ErrKeyNotFound", err)
 	}
-	key := bytes.Repeat([]byte{0x42}, keySize)
+	key := bytes.Repeat([]byte{0x42}, KeySize)
 	if err := ks.Set(ctx, cfg.Name, key); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
