@@ -239,10 +239,10 @@ func TestPrepareLLMStateMissingHealthyDegraded(t *testing.T) {
 }
 
 func TestInitializeLLMStateRequiresValidAddrAndSkipsNilHooks(t *testing.T) {
-	t.Run("invalid addr", func(t *testing.T) {
+	t.Run("invalid addr for HTTP hooks", func(t *testing.T) {
 		hooks := &fakeHooks{}
 		app := &appContext{cfg: &config.Config{Server: config.ServerConfig{Addr: "not-an-addr"}}}
-		_, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{})
+		_, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{}, true)
 		if err == nil || !strings.Contains(err.Error(), "failed to configure gateway handler") {
 			t.Fatalf("initializeLLMState error = %v, want gateway handler error", err)
 		}
@@ -251,14 +251,32 @@ func TestInitializeLLMStateRequiresValidAddrAndSkipsNilHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("nil hooks", func(t *testing.T) {
-		app := &appContext{cfg: &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:9090"}}}
-		state, err := initializeLLMState(t.Context(), app, nil, LLMOptions{})
+	t.Run("nil hooks skips addr validation", func(t *testing.T) {
+		app := &appContext{cfg: &config.Config{Server: config.ServerConfig{Addr: "not-an-addr"}}}
+		state, err := initializeLLMState(t.Context(), app, nil, LLMOptions{}, true)
 		if err != nil {
-			t.Fatalf("initializeLLMState error = %v", err)
+			t.Fatalf("initializeLLMState error = %v, want nil for nil hooks", err)
 		}
 		if state.handler != nil || state.runtime != nil {
 			t.Fatalf("state = %+v, want zero state", state)
+		}
+	})
+
+	t.Run("stdio skips addr validation", func(t *testing.T) {
+		hooks := &fakeHooks{}
+		app := &appContext{
+			cfg:     &config.Config{Server: config.ServerConfig{Addr: "not-an-addr"}},
+			cfgPath: "/cfg/config.yaml",
+		}
+		state, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{}, false)
+		if err != nil {
+			t.Fatalf("initializeLLMState error = %v, want nil for stdio", err)
+		}
+		if state.handler != nil || state.runtime != nil {
+			t.Fatalf("state = %+v, want zero state", state)
+		}
+		if hooks.startCalls.Load() != 1 {
+			t.Fatalf("StartRuntime calls = %d, want 1", hooks.startCalls.Load())
 		}
 	})
 
@@ -268,7 +286,7 @@ func TestInitializeLLMStateRequiresValidAddrAndSkipsNilHooks(t *testing.T) {
 			cfg:     &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:9090"}},
 			cfgPath: "/cfg/config.yaml",
 		}
-		state, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{Keystore: "key-file"})
+		state, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{Keystore: "key-file"}, true)
 		if err != nil {
 			t.Fatalf("initializeLLMState error = %v", err)
 		}
@@ -587,6 +605,44 @@ func TestDrainGatewayWithHooksOrderAndCloseLast(t *testing.T) {
 	}
 }
 
+func TestDrainGatewayCreatesFreshMCPContextAfterLLMDrain(t *testing.T) {
+	events := make(chan string, 8)
+	stopped := make(chan stopObservation, 1)
+	reg := registry.New()
+	if err := reg.Register(domain.NewModule(domain.ModuleConfig{
+		Name: "module", Transport: domain.TransportStdio, Command: "/bin/echo",
+	}), &contextStopClient{stopped: stopped}); err != nil {
+		t.Fatalf("register module: %v", err)
+	}
+	app := &appContext{reg: reg}
+	upstream := transport.NewUpstreamServer(reg)
+	runtime := &fakeRuntime{
+		handler:    http.NotFoundHandler(),
+		events:     events,
+		drainDelay: 100 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	drainGatewayWithHooksTimeout(app, upstream, cancel, nil, runtime, 50*time.Millisecond)
+
+	expectEvent(t, events, "drain")
+	expectEvent(t, events, "shutdown")
+	expectEvent(t, events, "close")
+	select {
+	case observation := <-stopped:
+		if observation.err != nil {
+			t.Fatalf("module Stop context expired before MCP drain: %v", observation.err)
+		}
+		if !observation.hasDeadline || !observation.futureDeadline {
+			t.Fatalf("module Stop context hasDeadline=%v futureDeadline=%v, want fresh MCP deadline", observation.hasDeadline, observation.futureDeadline)
+		}
+	default:
+		t.Fatal("module client was not stopped during drain")
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("app context err = %v, want context.Canceled", ctx.Err())
+	}
+}
+
 func TestRunSupervisorWorkerArgsIncludeLLMFlagsAndTimeouts(t *testing.T) {
 	t.Parallel()
 
@@ -670,10 +726,11 @@ func TestNewServeCmdWithHooksFlags(t *testing.T) {
 }
 
 type fakeRuntime struct {
-	handler   http.Handler
-	events    chan<- string
-	commitErr error
-	closeErr  error
+	handler    http.Handler
+	events     chan<- string
+	commitErr  error
+	closeErr   error
+	drainDelay time.Duration
 }
 
 func (r *fakeRuntime) record(name string) {
@@ -691,7 +748,15 @@ func (r *fakeRuntime) CommitToken() error {
 	return r.commitErr
 }
 
-func (r *fakeRuntime) Drain(context.Context) error {
+func (r *fakeRuntime) Drain(ctx context.Context) error {
+	if r.drainDelay > 0 {
+		timer := time.NewTimer(r.drainDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
 	r.record("drain")
 	return nil
 }
@@ -745,6 +810,32 @@ func (c *eventStopClient) CallTool(context.Context, domain.ToolCall) (domain.Too
 	return domain.ToolResult{}, nil
 }
 func (c *eventStopClient) Status() domain.ModuleStatus { return domain.StatusActive }
+
+type stopObservation struct {
+	err            error
+	hasDeadline    bool
+	futureDeadline bool
+}
+
+type contextStopClient struct {
+	stopped chan<- stopObservation
+}
+
+func (c *contextStopClient) Start(context.Context) error { return nil }
+func (c *contextStopClient) Stop(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	observation := stopObservation{err: ctx.Err(), hasDeadline: ok}
+	if ok {
+		observation.futureDeadline = deadline.After(time.Now())
+	}
+	c.stopped <- observation
+	return nil
+}
+func (c *contextStopClient) ListTools(context.Context) ([]domain.Tool, error) { return nil, nil }
+func (c *contextStopClient) CallTool(context.Context, domain.ToolCall) (domain.ToolResult, error) {
+	return domain.ToolResult{}, nil
+}
+func (c *contextStopClient) Status() domain.ModuleStatus { return domain.StatusActive }
 
 func newInheritedListener(t *testing.T) net.Listener {
 	t.Helper()

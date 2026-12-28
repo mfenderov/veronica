@@ -132,7 +132,7 @@ func runServerWithHooks(app *appContext, stdioMode bool, hooks LLMHooks, llmOpts
 	defer cancel()
 
 	upstream := prepareMCPServer(ctx, app, stdioMode)
-	state, err := initializeLLMState(ctx, app, hooks, llmOpts)
+	state, err := initializeLLMState(ctx, app, hooks, llmOpts, !stdioMode)
 	if err != nil {
 		return err
 	}
@@ -150,13 +150,17 @@ func prepareMCPServer(ctx context.Context, app *appContext, quiet bool) *transpo
 	return upstream
 }
 
-func initializeLLMState(ctx context.Context, app *appContext, hooks LLMHooks, llmOpts LLMOptions) (llmWorkerState, error) {
-	requiresAuth, err := config.RequiresGatewayAuth(app.cfg.Server.Addr)
-	if err != nil {
-		return llmWorkerState{}, fmt.Errorf("failed to configure gateway handler: %w", err)
-	}
+func initializeLLMState(ctx context.Context, app *appContext, hooks LLMHooks, llmOpts LLMOptions, forHTTP bool) (llmWorkerState, error) {
 	if hooks == nil {
 		return llmWorkerState{}, nil
+	}
+	requiresAuth := false
+	if forHTTP {
+		var err error
+		requiresAuth, err = config.RequiresGatewayAuth(app.cfg.Server.Addr)
+		if err != nil {
+			return llmWorkerState{}, fmt.Errorf("failed to configure gateway handler: %w", err)
+		}
 	}
 	return prepareLLMState(ctx, app.cfgPath, hooks, llmOpts, requiresAuth, os.Stderr), nil
 }
@@ -291,11 +295,12 @@ func drainAndServeHTTPWithHooks(app *appContext, upstream *transport.UpstreamSer
 }
 
 func drainGatewayWithHooks(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, tracker *supervisor.ConnTracker, runtime LLMRuntime) {
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), workerDrainTimeout)
-	defer shutdownCancel()
+	drainGatewayWithHooksTimeout(app, upstream, cancel, tracker, runtime, workerDrainTimeout)
+}
 
+func drainGatewayWithHooksTimeout(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, tracker *supervisor.ConnTracker, runtime LLMRuntime, mcpTimeout time.Duration) {
 	drainLLMRuntime(runtime)
-	drainMCPServer(app, upstream, shutdownCtx, tracker)
+	drainMCPServer(app, upstream, tracker, mcpTimeout)
 	closeLLMRuntime(runtime)
 	cancel()
 }
@@ -310,7 +315,10 @@ func drainLLMRuntime(runtime LLMRuntime) {
 	runtime.Shutdown()
 }
 
-func drainMCPServer(app *appContext, upstream *transport.UpstreamServer, shutdownCtx context.Context, tracker *supervisor.ConnTracker) {
+func drainMCPServer(app *appContext, upstream *transport.UpstreamServer, tracker *supervisor.ConnTracker, timeout time.Duration) {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), timeout)
+	defer shutdownCancel()
+
 	upstream.CloseSSESessions()
 	if tracker != nil {
 		_ = tracker.WaitIdle(shutdownCtx)
