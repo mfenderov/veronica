@@ -13,6 +13,7 @@ const (
 	errorTypePermission     = "permission_error"
 	errorTypeNotFound       = "not_found_error"
 	errorTypeRateLimit      = "rate_limit_error"
+	errorTypeOverloaded     = "overloaded_error"
 	errorTypeAPI            = "api_error"
 )
 

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mfenderov/veronica/internal/httpkit"
@@ -47,6 +48,7 @@ type Config struct {
 	TTFTTimeout         time.Duration
 	MaxTransientRetries int
 	IdleTimeout         time.Duration
+	DrainGrace          time.Duration
 	PreambleMaxEvents   int
 	PreambleMaxBytes    int
 	Readiness           func() Readiness
@@ -75,12 +77,15 @@ type Engine struct {
 	ttftTimeout         time.Duration
 	maxTransientRetries int
 	idleTimeout         time.Duration
+	drainGrace          time.Duration
 	preambleMaxEvents   int
 	preambleMaxBytes    int
 	readinessFn         func() Readiness
 	zoneTokens          llmdomain.ZoneTokenStore
 	gatewayToken        string
 	loopback            bool
+	draining            atomic.Bool
+	streams             *streamRegistry
 }
 
 // New validates cfg and builds an Engine.
@@ -118,12 +123,14 @@ func New(cfg Config) (*Engine, error) {
 		ttftTimeout:         ttftTimeoutOrDefault(cfg.TTFTTimeout),
 		maxTransientRetries: maxTransientRetriesOrDefault(cfg.MaxTransientRetries),
 		idleTimeout:         idleTimeoutOrDefault(cfg.IdleTimeout),
+		drainGrace:          drainGraceOrDefault(cfg.DrainGrace),
 		preambleMaxEvents:   preambleMaxEventsOrDefault(cfg.PreambleMaxEvents),
 		preambleMaxBytes:    preambleMaxBytesOrDefault(cfg.PreambleMaxBytes),
 		readinessFn:         cfg.Readiness,
 		zoneTokens:          cfg.ZoneTokens,
 		gatewayToken:        cfg.GatewayToken,
 		loopback:            cfg.Loopback,
+		streams:             newStreamRegistry(),
 	}, nil
 }
 
@@ -247,6 +254,9 @@ func buildPreparedTargets(fields map[string]json.RawMessage, targets []Target, p
 }
 
 func (e *Engine) handleMessages(w http.ResponseWriter, r *http.Request) {
+	if e.rejectWhileDraining(w) {
+		return
+	}
 	req, apiErr := e.prepareRequest(w, r, pathMessages)
 	if apiErr != nil {
 		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)
@@ -430,6 +440,9 @@ func (e *Engine) writeBufferedResponse(w http.ResponseWriter, r *http.Request, r
 }
 
 func (e *Engine) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	if e.rejectWhileDraining(w) {
+		return
+	}
 	req, apiErr := e.prepareRequest(w, r, pathCountTokens)
 	if apiErr != nil {
 		writeAnthropicError(w, apiErr.status, apiErr.kind, apiErr.message)

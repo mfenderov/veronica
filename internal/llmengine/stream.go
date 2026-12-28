@@ -23,7 +23,10 @@ const (
 	statusOverloaded         = 529
 )
 
-const sseErrorFrame = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream stream interrupted\"}}\n\n"
+const (
+	sseErrorFrame   = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream stream interrupted\"}}\n\n"
+	sseRestartFrame = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"server restarting\"}}\n\n"
+)
 
 var errIdleTimeout = errors.New("upstream stream idle timeout")
 
@@ -294,6 +297,7 @@ type streamSession struct {
 	buffered  []byte
 	committed bool
 	ttftMs    int64
+	drain     *activeStream
 }
 
 func (e *Engine) streamResponse(w http.ResponseWriter, r *http.Request, req *preparedRequest, res *attemptResult) streamOutcome {
@@ -306,6 +310,7 @@ func (e *Engine) streamResponse(w http.ResponseWriter, r *http.Request, req *pre
 		res:    res,
 		parser: &sseParser{},
 	}
+	defer session.releaseDrain()
 	reader := newIdleTimeoutReader(res.body, e.idleTimeout, res.cancel)
 	buffer := make([]byte, sseReadBufferBytes)
 	for {
@@ -344,6 +349,9 @@ func (s *streamSession) commit() *streamOutcome {
 	s.res.stopTTFT()
 	s.committed = true
 	s.ttftMs = s.engine.now().Sub(s.res.rec.started).Milliseconds()
+	if !s.parser.terminal {
+		s.registerDrain()
+	}
 	s.writeStreamHeaders()
 	s.w.WriteHeader(http.StatusOK)
 	_, _ = s.w.Write(s.buffered)
@@ -353,6 +361,22 @@ func (s *streamSession) commit() *streamOutcome {
 		return s.finishPostCommit("")
 	}
 	return nil
+}
+
+func (s *streamSession) registerDrain() {
+	s.drain = s.engine.streams.begin(func() {
+		if s.res.cancel != nil {
+			s.res.cancel()
+		}
+	})
+}
+
+func (s *streamSession) releaseDrain() {
+	if s.drain == nil {
+		return
+	}
+	s.engine.streams.end(s.drain)
+	s.drain = nil
 }
 
 func (s *streamSession) writeStreamHeaders() {
@@ -375,6 +399,9 @@ func (s *streamSession) handleReadEnd(timedOut bool, err error) *streamOutcome {
 	if !s.committed {
 		return s.handlePreCommitEnd(timedOut, err)
 	}
+	if s.drainAborted() {
+		return s.failPostCommitWithFrame(llmdomain.FailureStreamTruncated, sseRestartFrame)
+	}
 	if s.r.Context().Err() != nil {
 		return s.failPostCommit(llmdomain.FailureClientCanceled, false)
 	}
@@ -382,6 +409,10 @@ func (s *streamSession) handleReadEnd(timedOut bool, err error) *streamOutcome {
 		return s.failPostCommit(llmdomain.FailureIdleTimeout, true)
 	}
 	return s.failPostCommit(llmdomain.FailureStreamTruncated, true)
+}
+
+func (s *streamSession) drainAborted() bool {
+	return s.drain != nil && s.drain.aborted.Load() && !s.parser.terminal
 }
 
 func (s *streamSession) handlePreCommitEnd(timedOut bool, err error) *streamOutcome {
@@ -412,9 +443,14 @@ func (s *streamSession) precommitOutcome(kind streamFailureKind, class llmdomain
 
 func (s *streamSession) failPostCommit(class llmdomain.FailureClass, writeErrorFrame bool) *streamOutcome {
 	if writeErrorFrame {
-		_, _ = io.WriteString(s.w, sseErrorFrame)
-		flushWriter(s.w)
+		return s.failPostCommitWithFrame(class, sseErrorFrame)
 	}
+	return s.finishPostCommit(class)
+}
+
+func (s *streamSession) failPostCommitWithFrame(class llmdomain.FailureClass, frame string) *streamOutcome {
+	_, _ = io.WriteString(s.w, frame)
+	flushWriter(s.w)
 	return s.finishPostCommit(class)
 }
 
