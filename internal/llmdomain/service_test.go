@@ -293,6 +293,9 @@ func (fakeControlService) ToggleModel(context.Context, string, string, bool) (Mo
 func (fakeControlService) ClearCooldown(context.Context, ClearCooldownRequest) (int, error) {
 	return 0, nil
 }
+func (fakeControlService) UpdateProviderMetadata(context.Context, string, ProviderMetadataUpdate) (ProviderMetadata, error) {
+	return ProviderMetadata{}, nil
+}
 
 type fakeAuthFlowService struct{}
 
@@ -377,6 +380,9 @@ func TestFakeServicesSatisfyInterfaces(t *testing.T) {
 	}
 	if _, err := control.ClearCooldown(ctx, ClearCooldownRequest{}); err != nil {
 		t.Errorf("ClearCooldown() error = %v", err)
+	}
+	if _, err := control.UpdateProviderMetadata(ctx, "copilot", ProviderMetadataUpdate{}); err != nil {
+		t.Errorf("UpdateProviderMetadata() error = %v", err)
 	}
 	authFlow := AuthFlowService(fakeAuthFlowService{})
 	if _, err := authFlow.StartCopilotLogin(ctx, "copilot"); err != nil {

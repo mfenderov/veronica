@@ -41,6 +41,7 @@ type Config struct {
 	ModelCache          llmdomain.ModelCacheStore
 	Cooldowns           llmdomain.CooldownStore
 	RuntimeState        llmdomain.RuntimeStateStore
+	ProviderMetadata    llmdomain.ProviderMetadataStore
 	Now                 func() time.Time
 	MaxBodyBytes        int64
 	TTFTTimeout         time.Duration
@@ -67,6 +68,7 @@ type Engine struct {
 	modelCache          llmdomain.ModelCacheStore
 	cooldowns           llmdomain.CooldownStore
 	runtimeState        llmdomain.RuntimeStateStore
+	providerMetadata    llmdomain.ProviderMetadataStore
 	events              *eventHub
 	now                 func() time.Time
 	maxBodyBytes        int64
@@ -109,6 +111,7 @@ func New(cfg Config) (*Engine, error) {
 		modelCache:          cfg.ModelCache,
 		cooldowns:           cfg.Cooldowns,
 		runtimeState:        cfg.RuntimeState,
+		providerMetadata:    cfg.ProviderMetadata,
 		events:              newEventHub(),
 		now:                 defaultNow(cfg.Now),
 		maxBodyBytes:        defaultMaxBodyBytesValue(cfg.MaxBodyBytes),

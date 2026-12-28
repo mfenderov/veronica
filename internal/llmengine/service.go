@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mfenderov/veronica/internal/llmdomain"
 )
@@ -17,6 +19,9 @@ const (
 	checkStatusOK    = "ok"
 	checkStatusWarn  = "warn"
 	checkStatusError = "error"
+
+	maxProviderDisplayNameRunes = 128
+	maxProviderNotesRunes       = 1024
 )
 
 var (
@@ -26,8 +31,9 @@ var (
 )
 
 var (
-	errRuntimeStateNotConfigured  = errors.New("llmengine: runtime state store is not configured")
-	errCooldownStoreNotConfigured = errors.New("llmengine: cooldown store is not configured")
+	errRuntimeStateNotConfigured     = errors.New("llmengine: runtime state store is not configured")
+	errCooldownStoreNotConfigured    = errors.New("llmengine: cooldown store is not configured")
+	errProviderMetadataNotConfigured = errors.New("llmengine: provider metadata store is not configured")
 )
 
 // Status summarizes readiness, configured zones, and runtime store counts.
@@ -120,10 +126,11 @@ func (e *Engine) ListProviders(ctx context.Context) ([]llmdomain.ProviderSummary
 	for _, providerID := range e.sortedProviderIDs() {
 		provider := e.providers[providerID]
 		summaries = append(summaries, llmdomain.ProviderSummary{
-			ID:      providerID,
-			Dialect: provider.Dialect(),
-			Zone:    provider.Zone(),
-			Enabled: e.providerEnabled(ctx, providerID),
+			ID:          providerID,
+			DisplayName: e.providerDisplayName(ctx, providerID),
+			Dialect:     provider.Dialect(),
+			Zone:        provider.Zone(),
+			Enabled:     e.providerEnabled(ctx, providerID),
 		})
 	}
 	return summaries, nil
@@ -331,11 +338,117 @@ func (e *Engine) ToggleProvider(ctx context.Context, providerID string, enabled 
 		return llmdomain.ProviderSummary{}, err
 	}
 	return llmdomain.ProviderSummary{
-		ID:      providerID,
-		Dialect: provider.Dialect(),
-		Zone:    provider.Zone(),
-		Enabled: enabled,
+		ID:          providerID,
+		DisplayName: e.providerDisplayName(ctx, providerID),
+		Dialect:     provider.Dialect(),
+		Zone:        provider.Zone(),
+		Enabled:     enabled,
 	}, nil
+}
+
+// UpdateProviderMetadata updates operator-provided display metadata for a provider.
+func (e *Engine) UpdateProviderMetadata(ctx context.Context, providerID string, update llmdomain.ProviderMetadataUpdate) (llmdomain.ProviderMetadata, error) {
+	if _, ok := e.providers[providerID]; !ok {
+		return llmdomain.ProviderMetadata{}, fmt.Errorf("llmengine: update provider metadata: %w", llmdomain.ErrProviderNotFound)
+	}
+	if err := validateProviderMetadataUpdate(update); err != nil {
+		return llmdomain.ProviderMetadata{}, err
+	}
+	if e.providerMetadata == nil {
+		return llmdomain.ProviderMetadata{}, errProviderMetadataNotConfigured
+	}
+	current, err := e.loadProviderMetadata(ctx, providerID)
+	if err != nil {
+		return llmdomain.ProviderMetadata{}, err
+	}
+	next, err := applyProviderMetadataUpdate(current, update)
+	if err != nil {
+		return llmdomain.ProviderMetadata{}, err
+	}
+	return e.storeProviderMetadata(ctx, providerID, next)
+}
+
+func validateProviderMetadataUpdate(update llmdomain.ProviderMetadataUpdate) error {
+	if update.DisplayName == nil && update.Notes == nil {
+		return fmt.Errorf("%w: no metadata fields provided", llmdomain.ErrInvalidControlRequest)
+	}
+	return nil
+}
+
+func (e *Engine) loadProviderMetadata(ctx context.Context, providerID string) (llmdomain.ProviderMetadata, error) {
+	meta, found, err := e.providerMetadata.GetProviderMetadata(ctx, providerID)
+	if err != nil {
+		return llmdomain.ProviderMetadata{}, fmt.Errorf("llmengine: get provider metadata: %w", err)
+	}
+	if !found {
+		return llmdomain.ProviderMetadata{Provider: providerID}, nil
+	}
+	meta.Provider = providerID
+	return meta, nil
+}
+
+func applyProviderMetadataUpdate(current llmdomain.ProviderMetadata, update llmdomain.ProviderMetadataUpdate) (llmdomain.ProviderMetadata, error) {
+	if update.DisplayName != nil {
+		current.DisplayName = *update.DisplayName
+	}
+	if update.Notes != nil {
+		current.Notes = *update.Notes
+	}
+	if err := validateProviderMetadata(current); err != nil {
+		return llmdomain.ProviderMetadata{}, err
+	}
+	return current, nil
+}
+
+func validateProviderMetadata(meta llmdomain.ProviderMetadata) error {
+	if utf8.RuneCountInString(meta.DisplayName) > maxProviderDisplayNameRunes {
+		return fmt.Errorf("%w: display_name must be at most %d characters", llmdomain.ErrInvalidControlRequest, maxProviderDisplayNameRunes)
+	}
+	if strings.ContainsFunc(meta.DisplayName, invalidDisplayNameRune) {
+		return fmt.Errorf("%w: display_name contains invalid characters", llmdomain.ErrInvalidControlRequest)
+	}
+	if utf8.RuneCountInString(meta.Notes) > maxProviderNotesRunes {
+		return fmt.Errorf("%w: notes must be at most %d characters", llmdomain.ErrInvalidControlRequest, maxProviderNotesRunes)
+	}
+	if strings.ContainsFunc(meta.Notes, invalidNotesRune) {
+		return fmt.Errorf("%w: notes contains invalid characters", llmdomain.ErrInvalidControlRequest)
+	}
+	return nil
+}
+
+func invalidDisplayNameRune(r rune) bool {
+	return r < 0x20 || r == 0x7f
+}
+
+func invalidNotesRune(r rune) bool {
+	if r == '\n' || r == '\t' {
+		return false
+	}
+	return r < 0x20 || r == 0x7f
+}
+
+func (e *Engine) storeProviderMetadata(ctx context.Context, providerID string, meta llmdomain.ProviderMetadata) (llmdomain.ProviderMetadata, error) {
+	meta.Provider = providerID
+	meta.UpdatedAt = e.now()
+	if err := e.providerMetadata.SetProviderMetadata(ctx, meta); err != nil {
+		return llmdomain.ProviderMetadata{}, fmt.Errorf("llmengine: set provider metadata: %w", err)
+	}
+	return meta, nil
+}
+
+func (e *Engine) providerDisplayName(ctx context.Context, providerID string) string {
+	if e.providerMetadata == nil {
+		return ""
+	}
+	meta, found, err := e.providerMetadata.GetProviderMetadata(ctx, providerID)
+	if err != nil {
+		slog.Warn("llm provider metadata lookup failed", "provider", providerID, "error", err)
+		return ""
+	}
+	if !found {
+		return ""
+	}
+	return meta.DisplayName
 }
 
 // ToggleModel sets a model's runtime enabled state.

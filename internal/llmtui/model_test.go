@@ -135,6 +135,10 @@ func (f *fakeControl) ClearCooldown(ctx context.Context, req llmdomain.ClearCool
 	return f.cleared, nil
 }
 
+func (f *fakeControl) UpdateProviderMetadata(_ context.Context, providerID string, _ llmdomain.ProviderMetadataUpdate) (llmdomain.ProviderMetadata, error) {
+	return llmdomain.ProviderMetadata{Provider: providerID}, nil
+}
+
 type fakeEvents struct {
 	ch      chan llmdomain.RequestEvent
 	err     error

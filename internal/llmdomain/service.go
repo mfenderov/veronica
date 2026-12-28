@@ -217,6 +217,7 @@ type ReadService interface {
 // ControlService exposes runtime control operations.
 type ControlService interface {
 	ToggleProvider(ctx context.Context, providerID string, enabled bool) (ProviderSummary, error)
+	UpdateProviderMetadata(ctx context.Context, providerID string, update ProviderMetadataUpdate) (ProviderMetadata, error)
 	ToggleModel(ctx context.Context, providerID, modelID string, enabled bool) (ModelSummary, error)
 	ClearCooldown(ctx context.Context, req ClearCooldownRequest) (int, error)
 }

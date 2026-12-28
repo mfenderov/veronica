@@ -227,6 +227,14 @@ func (c *Client) ToggleProvider(ctx context.Context, providerID string, enabled 
 	return out, err
 }
 
+// UpdateProviderMetadata updates operator-provided metadata for a provider.
+func (c *Client) UpdateProviderMetadata(ctx context.Context, providerID string, update llmdomain.ProviderMetadataUpdate) (llmdomain.ProviderMetadata, error) {
+	path := "/control/v1/providers/" + url.PathEscape(providerID) + "/metadata"
+	var out llmdomain.ProviderMetadata
+	err := c.doJSON(ctx, http.MethodPost, path, update, &out)
+	return out, err
+}
+
 // ToggleModel enables or disables a discovered model at runtime.
 func (c *Client) ToggleModel(ctx context.Context, providerID, modelID string, enabled bool) (llmdomain.ModelSummary, error) {
 	var out llmdomain.ModelSummary

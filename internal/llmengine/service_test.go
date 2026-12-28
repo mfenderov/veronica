@@ -1,11 +1,14 @@
 package llmengine
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -765,4 +768,509 @@ func TestClearCooldownFiltersAndCounts(t *testing.T) {
 			t.Error("ClearCooldown made no store calls, want at least one attempt")
 		}
 	})
+}
+
+type fakeProviderMetadataStore struct {
+	mu          sync.Mutex
+	entries     map[string]llmdomain.ProviderMetadata
+	getErr      error
+	setErr      error
+	getCalls    []string
+	setCalls    []llmdomain.ProviderMetadata
+	setAttempts int
+}
+
+func newFakeProviderMetadataStore() *fakeProviderMetadataStore {
+	return &fakeProviderMetadataStore{entries: make(map[string]llmdomain.ProviderMetadata)}
+}
+
+func (f *fakeProviderMetadataStore) GetProviderMetadata(_ context.Context, provider string) (llmdomain.ProviderMetadata, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getCalls = append(f.getCalls, provider)
+	if f.getErr != nil {
+		return llmdomain.ProviderMetadata{}, false, f.getErr
+	}
+	meta, found := f.entries[provider]
+	return meta, found, nil
+}
+
+func (f *fakeProviderMetadataStore) SetProviderMetadata(_ context.Context, meta llmdomain.ProviderMetadata) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setAttempts++
+	if f.setErr != nil {
+		return f.setErr
+	}
+	f.setCalls = append(f.setCalls, meta)
+	f.entries[meta.Provider] = meta
+	return nil
+}
+
+func (f *fakeProviderMetadataStore) ListProviderMetadata(context.Context) ([]llmdomain.ProviderMetadata, error) {
+	return nil, nil
+}
+
+func (f *fakeProviderMetadataStore) setGetErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getErr = err
+}
+
+func (f *fakeProviderMetadataStore) setSetErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setErr = err
+}
+
+func (f *fakeProviderMetadataStore) getCallsCopy() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.getCalls...)
+}
+
+func (f *fakeProviderMetadataStore) setCallsCopy() []llmdomain.ProviderMetadata {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]llmdomain.ProviderMetadata(nil), f.setCalls...)
+}
+
+func (f *fakeProviderMetadataStore) setAttemptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.setAttempts
+}
+
+func newMetadataHarness(t *testing.T) (*harness, *fakeProviderMetadataStore) {
+	t.Helper()
+	store := newFakeProviderMetadataStore()
+	h := newHarness(t, func(cfg *Config) { cfg.ProviderMetadata = store })
+	return h, store
+}
+
+func TestUpdateProviderMetadataPersistsAndUpdatesSummary(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	store := newFakeProviderMetadataStore()
+	h := newHarness(t, func(cfg *Config) {
+		cfg.ProviderMetadata = store
+		cfg.RuntimeState = newFakeRuntimeState()
+		cfg.Now = func() time.Time { return now }
+	})
+
+	displayName := "Hugging Face"
+	notes := "Preferred provider"
+	updated, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{
+		DisplayName: &displayName,
+		Notes:       &notes,
+	})
+	if err != nil {
+		t.Fatalf("UpdateProviderMetadata() error = %v", err)
+	}
+	want := llmdomain.ProviderMetadata{
+		Provider: "hf", DisplayName: "Hugging Face", Notes: "Preferred provider", UpdatedAt: now,
+	}
+	if updated != want {
+		t.Errorf("UpdateProviderMetadata() = %+v, want %+v", updated, want)
+	}
+	if calls := store.setCallsCopy(); !reflect.DeepEqual(calls, []llmdomain.ProviderMetadata{want}) {
+		t.Errorf("SetProviderMetadata calls = %+v, want [%+v]", calls, want)
+	}
+
+	providers, err := h.engine.ListProviders(t.Context())
+	if err != nil {
+		t.Fatalf("ListProviders() error = %v", err)
+	}
+	wantProviders := []llmdomain.ProviderSummary{
+		{ID: "hf", DisplayName: "Hugging Face", Dialect: "fake", Zone: "work", Enabled: true},
+	}
+	if !reflect.DeepEqual(providers, wantProviders) {
+		t.Errorf("ListProviders() = %+v, want %+v", providers, wantProviders)
+	}
+
+	summary, err := h.engine.ToggleProvider(t.Context(), "hf", false)
+	if err != nil {
+		t.Fatalf("ToggleProvider() error = %v", err)
+	}
+	wantSummary := llmdomain.ProviderSummary{
+		ID: "hf", DisplayName: "Hugging Face", Dialect: "fake", Zone: "work", Enabled: false,
+	}
+	if summary != wantSummary {
+		t.Errorf("ToggleProvider() = %+v, want %+v", summary, wantSummary)
+	}
+
+	now = now.Add(time.Minute)
+	newNotes := "Updated notes"
+	updated, err = h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{Notes: &newNotes})
+	if err != nil {
+		t.Fatalf("UpdateProviderMetadata(partial) error = %v", err)
+	}
+	wantPartial := llmdomain.ProviderMetadata{
+		Provider: "hf", DisplayName: "Hugging Face", Notes: "Updated notes", UpdatedAt: now,
+	}
+	if updated != wantPartial {
+		t.Errorf("UpdateProviderMetadata(partial) = %+v, want %+v", updated, wantPartial)
+	}
+
+	empty := ""
+	if _, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &empty}); err != nil {
+		t.Fatalf("UpdateProviderMetadata(clear) error = %v", err)
+	}
+	providers, err = h.engine.ListProviders(t.Context())
+	if err != nil {
+		t.Fatalf("ListProviders(cleared) error = %v", err)
+	}
+	if len(providers) != 1 || providers[0].DisplayName != "" {
+		t.Errorf("ListProviders(cleared) = %+v, want empty DisplayName", providers)
+	}
+	if got := store.setAttemptCount(); got != 3 {
+		t.Errorf("SetProviderMetadata attempts = %d, want 3", got)
+	}
+}
+
+func TestUpdateProviderMetadataValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unknown provider", func(t *testing.T) {
+		t.Parallel()
+		h, store := newMetadataHarness(t)
+		displayName := "Hugging Face"
+		if _, err := h.engine.UpdateProviderMetadata(t.Context(), "ghost", llmdomain.ProviderMetadataUpdate{DisplayName: &displayName}); !errors.Is(err, llmdomain.ErrProviderNotFound) {
+			t.Errorf("UpdateProviderMetadata(unknown) error = %v, want ErrProviderNotFound", err)
+		}
+		if len(store.getCallsCopy()) != 0 || store.setAttemptCount() != 0 {
+			t.Errorf("store calls = get:%v set:%d, want none", store.getCallsCopy(), store.setAttemptCount())
+		}
+	})
+
+	t.Run("no metadata fields", func(t *testing.T) {
+		t.Parallel()
+		h, store := newMetadataHarness(t)
+		_, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{})
+		if !errors.Is(err, llmdomain.ErrInvalidControlRequest) {
+			t.Fatalf("UpdateProviderMetadata(no fields) error = %v, want ErrInvalidControlRequest", err)
+		}
+		if !strings.Contains(err.Error(), "no metadata fields provided") {
+			t.Errorf("error = %q, want no metadata fields provided", err)
+		}
+		if len(store.getCallsCopy()) != 0 || store.setAttemptCount() != 0 {
+			t.Errorf("store calls = get:%v set:%d, want none", store.getCallsCopy(), store.setAttemptCount())
+		}
+	})
+
+	t.Run("nil metadata store", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t, nil)
+		displayName := "Hugging Face"
+		_, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &displayName})
+		if err == nil || err.Error() != "llmengine: provider metadata store is not configured" {
+			t.Errorf("UpdateProviderMetadata(nil store) error = %v, want provider metadata store is not configured", err)
+		}
+	})
+
+	t.Run("display name validation", func(t *testing.T) {
+		t.Parallel()
+		invalid := []struct {
+			name        string
+			value       string
+			leak        string
+			wantMessage string
+		}{
+			{
+				name:        "too long",
+				value:       strings.Repeat("é", 129),
+				leak:        "ééé",
+				wantMessage: "display_name must be at most 128 characters",
+			},
+			{
+				name:        "nul",
+				value:       "leak-display-marker\x00",
+				leak:        "leak-display-marker",
+				wantMessage: "display_name contains invalid characters",
+			},
+			{
+				name:        "tab",
+				value:       "leak-display-marker\t",
+				leak:        "leak-display-marker",
+				wantMessage: "display_name contains invalid characters",
+			},
+			{
+				name:        "newline",
+				value:       "leak-display-marker\n",
+				leak:        "leak-display-marker",
+				wantMessage: "display_name contains invalid characters",
+			},
+			{
+				name:        "carriage return",
+				value:       "leak-display-marker\r",
+				leak:        "leak-display-marker",
+				wantMessage: "display_name contains invalid characters",
+			},
+			{
+				name:        "unit separator",
+				value:       "leak-display-marker\x1f",
+				leak:        "leak-display-marker",
+				wantMessage: "display_name contains invalid characters",
+			},
+			{
+				name:        "delete",
+				value:       "leak-display-marker\x7f",
+				leak:        "leak-display-marker",
+				wantMessage: "display_name contains invalid characters",
+			},
+		}
+		for _, tc := range invalid {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				h, store := newMetadataHarness(t)
+				value := tc.value
+				_, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &value})
+				if !errors.Is(err, llmdomain.ErrInvalidControlRequest) {
+					t.Fatalf("UpdateProviderMetadata() error = %v, want ErrInvalidControlRequest", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantMessage) {
+					t.Errorf("error = %q, want %q", err, tc.wantMessage)
+				}
+				if strings.Contains(err.Error(), tc.leak) {
+					t.Errorf("error = %q echoes field value", err)
+				}
+				if calls := store.setAttemptCount(); calls != 0 {
+					t.Errorf("SetProviderMetadata attempts = %d, want 0", calls)
+				}
+			})
+		}
+
+		valid := []struct {
+			name  string
+			value string
+		}{
+			{name: "max runes", value: strings.Repeat("é", 128)},
+			{name: "printable unicode", value: "Ünïcode – provider"},
+		}
+		for _, tc := range valid {
+			t.Run("valid/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				h, store := newMetadataHarness(t)
+				value := tc.value
+				meta, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &value})
+				if err != nil {
+					t.Fatalf("UpdateProviderMetadata() error = %v", err)
+				}
+				if meta.DisplayName != value {
+					t.Errorf("DisplayName = %q, want %q", meta.DisplayName, value)
+				}
+				if calls := store.setAttemptCount(); calls != 1 {
+					t.Errorf("SetProviderMetadata attempts = %d, want 1", calls)
+				}
+			})
+		}
+	})
+
+	t.Run("notes validation", func(t *testing.T) {
+		t.Parallel()
+		invalid := []struct {
+			name        string
+			value       string
+			leak        string
+			wantMessage string
+		}{
+			{
+				name:        "too long",
+				value:       strings.Repeat("é", 1025),
+				leak:        "ééé",
+				wantMessage: "notes must be at most 1024 characters",
+			},
+			{
+				name:        "nul",
+				value:       "leak-notes-marker\x00",
+				leak:        "leak-notes-marker",
+				wantMessage: "notes contains invalid characters",
+			},
+			{
+				name:        "carriage return",
+				value:       "leak-notes-marker\r",
+				leak:        "leak-notes-marker",
+				wantMessage: "notes contains invalid characters",
+			},
+			{
+				name:        "unit separator",
+				value:       "leak-notes-marker\x1f",
+				leak:        "leak-notes-marker",
+				wantMessage: "notes contains invalid characters",
+			},
+			{
+				name:        "delete",
+				value:       "leak-notes-marker\x7f",
+				leak:        "leak-notes-marker",
+				wantMessage: "notes contains invalid characters",
+			},
+		}
+		for _, tc := range invalid {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				h, store := newMetadataHarness(t)
+				value := tc.value
+				_, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{Notes: &value})
+				if !errors.Is(err, llmdomain.ErrInvalidControlRequest) {
+					t.Fatalf("UpdateProviderMetadata() error = %v, want ErrInvalidControlRequest", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantMessage) {
+					t.Errorf("error = %q, want %q", err, tc.wantMessage)
+				}
+				if strings.Contains(err.Error(), tc.leak) {
+					t.Errorf("error = %q echoes field value", err)
+				}
+				if calls := store.setAttemptCount(); calls != 0 {
+					t.Errorf("SetProviderMetadata attempts = %d, want 0", calls)
+				}
+			})
+		}
+
+		valid := []struct {
+			name  string
+			value string
+		}{
+			{name: "max runes", value: strings.Repeat("é", 1024)},
+			{name: "newline and tab", value: "line one\nline two\tcol"},
+			{name: "printable unicode", value: "Ünïcode – notes"},
+		}
+		for _, tc := range valid {
+			t.Run("valid/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				h, store := newMetadataHarness(t)
+				value := tc.value
+				meta, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{Notes: &value})
+				if err != nil {
+					t.Fatalf("UpdateProviderMetadata() error = %v", err)
+				}
+				if meta.Notes != value {
+					t.Errorf("Notes = %q, want %q", meta.Notes, value)
+				}
+				if calls := store.setAttemptCount(); calls != 1 {
+					t.Errorf("SetProviderMetadata attempts = %d, want 1", calls)
+				}
+			})
+		}
+	})
+
+	t.Run("get error propagated", func(t *testing.T) {
+		t.Parallel()
+		h, store := newMetadataHarness(t)
+		boom := errors.New("get failed")
+		store.setGetErr(boom)
+		displayName := "HF"
+		if _, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &displayName}); !errors.Is(err, boom) {
+			t.Errorf("UpdateProviderMetadata(get error) error = %v, want get failed", err)
+		}
+		if calls := store.setAttemptCount(); calls != 0 {
+			t.Errorf("SetProviderMetadata attempts = %d, want 0", calls)
+		}
+	})
+
+	t.Run("set error propagated", func(t *testing.T) {
+		t.Parallel()
+		h, store := newMetadataHarness(t)
+		boom := errors.New("set failed")
+		store.setSetErr(boom)
+		displayName := "HF"
+		if _, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &displayName}); !errors.Is(err, boom) {
+			t.Errorf("UpdateProviderMetadata(set error) error = %v, want set failed", err)
+		}
+		if calls := store.setAttemptCount(); calls != 1 {
+			t.Errorf("SetProviderMetadata attempts = %d, want 1", calls)
+		}
+	})
+
+	t.Run("missing metadata starts empty and preserves untouched field", func(t *testing.T) {
+		t.Parallel()
+		store := newFakeProviderMetadataStore()
+		now := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+		h := newHarness(t, func(cfg *Config) {
+			cfg.ProviderMetadata = store
+			cfg.Now = func() time.Time { return now }
+		})
+		notes := "initial notes"
+		meta, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{Notes: &notes})
+		if err != nil {
+			t.Fatalf("UpdateProviderMetadata(notes) error = %v", err)
+		}
+		want := llmdomain.ProviderMetadata{Provider: "hf", Notes: "initial notes", UpdatedAt: now}
+		if meta != want {
+			t.Errorf("UpdateProviderMetadata(notes) = %+v, want %+v", meta, want)
+		}
+		now = now.Add(time.Minute)
+		displayName := "Hugging Face"
+		meta, err = h.engine.UpdateProviderMetadata(t.Context(), "hf", llmdomain.ProviderMetadataUpdate{DisplayName: &displayName})
+		if err != nil {
+			t.Fatalf("UpdateProviderMetadata(display name) error = %v", err)
+		}
+		want = llmdomain.ProviderMetadata{
+			Provider: "hf", DisplayName: "Hugging Face", Notes: "initial notes", UpdatedAt: now,
+		}
+		if meta != want {
+			t.Errorf("UpdateProviderMetadata(display name) = %+v, want %+v", meta, want)
+		}
+	})
+}
+
+func TestListProvidersIgnoresMetadataStoreErrorWithWarning(t *testing.T) {
+	capture := &warnCaptureHandler{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(capture))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	store := newFakeProviderMetadataStore()
+	store.setGetErr(errors.New("metadata store down"))
+	h := newHarness(t, func(cfg *Config) {
+		cfg.ProviderMetadata = store
+		cfg.RuntimeState = newFakeRuntimeState()
+	})
+
+	providers, err := h.engine.ListProviders(t.Context())
+	if err != nil {
+		t.Fatalf("ListProviders() error = %v", err)
+	}
+	want := []llmdomain.ProviderSummary{
+		{ID: "hf", Dialect: "fake", Zone: "work", Enabled: true},
+	}
+	if !reflect.DeepEqual(providers, want) {
+		t.Errorf("ListProviders() = %+v, want %+v", providers, want)
+	}
+
+	summary, err := h.engine.ToggleProvider(t.Context(), "hf", false)
+	if err != nil {
+		t.Fatalf("ToggleProvider() error = %v", err)
+	}
+	if summary.ID != "hf" || summary.DisplayName != "" || summary.Enabled {
+		t.Errorf("ToggleProvider() = %+v, want hf disabled with empty DisplayName", summary)
+	}
+	if got := capture.warningsWithMessage("provider metadata lookup failed"); got < 2 {
+		t.Errorf("provider metadata warnings = %d, want at least 2", got)
+	}
+
+	before := capture.warningsWithMessage("provider metadata lookup failed")
+	missingH := newHarness(t, func(cfg *Config) { cfg.ProviderMetadata = newFakeProviderMetadataStore() })
+	missingProviders, err := missingH.engine.ListProviders(t.Context())
+	if err != nil {
+		t.Fatalf("ListProviders(missing metadata) error = %v", err)
+	}
+	if len(missingProviders) != 1 || missingProviders[0].DisplayName != "" {
+		t.Errorf("ListProviders(missing metadata) = %+v, want empty DisplayName", missingProviders)
+	}
+	if got := capture.warningsWithMessage("provider metadata lookup failed"); got != before {
+		t.Errorf("missing metadata warnings = %d, want %d", got, before)
+	}
+
+	nilH := newHarness(t, nil)
+	nilProviders, err := nilH.engine.ListProviders(t.Context())
+	if err != nil {
+		t.Fatalf("ListProviders(nil store) error = %v", err)
+	}
+	if len(nilProviders) != 1 || nilProviders[0].DisplayName != "" {
+		t.Errorf("ListProviders(nil store) = %+v, want empty DisplayName", nilProviders)
+	}
+	if got := capture.warningsWithMessage("provider metadata lookup failed"); got != before {
+		t.Errorf("nil store warnings = %d, want %d", got, before)
+	}
 }

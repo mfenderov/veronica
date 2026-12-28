@@ -313,6 +313,7 @@ func TestControlServiceCalls(t *testing.T) {
 
 	const providerID = "prov/ider 1"
 	providerJSON := `{"id":"prov/ider 1","dialect":"anthropic","zone":"default","enabled":true}`
+	metadataJSON := `{"provider":"prov/ider 1","display_name":"Hugging Face","notes":"preferred","updated_at":"2026-12-24T10:00:00Z"}`
 	modelJSON := `{"provider":"p1","model_id":"m1","display_name":"Model One","zone":"default","enabled":false}`
 
 	rec := &recorder{}
@@ -322,6 +323,8 @@ func TestControlServiceCalls(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/control/v1/providers/prov%2Fider%201/toggle":
 			_, _ = io.WriteString(w, providerJSON)
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/control/v1/providers/prov%2Fider%201/metadata":
+			_, _ = io.WriteString(w, metadataJSON)
 		case r.Method == http.MethodPost && r.URL.Path == "/control/v1/models/toggle":
 			_, _ = io.WriteString(w, modelJSON)
 		case r.Method == http.MethodPost && r.URL.Path == "/control/v1/cooldowns/clear":
@@ -345,6 +348,30 @@ func TestControlServiceCalls(t *testing.T) {
 	wantProvider := llmdomain.ProviderSummary{ID: providerID, Dialect: "anthropic", Zone: "default", Enabled: true}
 	if !reflect.DeepEqual(provider, wantProvider) {
 		t.Errorf("ToggleProvider() = %+v, want %+v", provider, wantProvider)
+	}
+
+	displayName := "Hugging Face"
+	notes := "preferred"
+	metadata, err := client.UpdateProviderMetadata(ctx, providerID, llmdomain.ProviderMetadataUpdate{
+		DisplayName: &displayName,
+		Notes:       &notes,
+	})
+	if err != nil {
+		t.Fatalf("UpdateProviderMetadata: %v", err)
+	}
+	wantMetadata := llmdomain.ProviderMetadata{
+		Provider:    providerID,
+		DisplayName: "Hugging Face",
+		Notes:       "preferred",
+		UpdatedAt:   time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC),
+	}
+	if !reflect.DeepEqual(metadata, wantMetadata) {
+		t.Errorf("UpdateProviderMetadata() = %+v, want %+v", metadata, wantMetadata)
+	}
+
+	empty := ""
+	if _, err := client.UpdateProviderMetadata(ctx, providerID, llmdomain.ProviderMetadataUpdate{DisplayName: &empty}); err != nil {
+		t.Fatalf("UpdateProviderMetadata(clear): %v", err)
 	}
 
 	model, err := client.ToggleModel(ctx, "p1", "m1", false)
@@ -379,6 +406,22 @@ func TestControlServiceCalls(t *testing.T) {
 			auth:        bearer,
 			contentType: "application/json",
 			body:        `{"enabled":true}`,
+		},
+		{
+			method:      http.MethodPost,
+			path:        "/control/v1/providers/prov/ider 1/metadata",
+			escapedPath: "/control/v1/providers/prov%2Fider%201/metadata",
+			auth:        bearer,
+			contentType: "application/json",
+			body:        `{"display_name":"Hugging Face","notes":"preferred"}`,
+		},
+		{
+			method:      http.MethodPost,
+			path:        "/control/v1/providers/prov/ider 1/metadata",
+			escapedPath: "/control/v1/providers/prov%2Fider%201/metadata",
+			auth:        bearer,
+			contentType: "application/json",
+			body:        `{"display_name":""}`,
 		},
 		{
 			method:      http.MethodPost,

@@ -291,6 +291,7 @@ func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases ma
 		ModelCache:          store,
 		Cooldowns:           store,
 		RuntimeState:        store,
+		ProviderMetadata:    store,
 		Now:                 time.Now,
 		MaxBodyBytes:        cfg.Server.MaxBodyBytes,
 		TTFTTimeout:         60 * time.Second,

@@ -127,17 +127,25 @@ type modelToggleCall struct {
 	enabled    bool
 }
 
+type updateMetadataCall struct {
+	providerID string
+	update     llmdomain.ProviderMetadataUpdate
+}
+
 type fakeControl struct {
 	mu                sync.Mutex
 	providerSummary   llmdomain.ProviderSummary
 	modelSummary      llmdomain.ModelSummary
+	providerMetadata  llmdomain.ProviderMetadata
 	cleared           int
 	toggleProviderErr error
 	toggleModelErr    error
+	updateMetadataErr error
 	clearErr          error
 	calls             int
 	providerCalls     []providerToggleCall
 	modelCalls        []modelToggleCall
+	metadataCalls     []updateMetadataCall
 	clearCalls        []llmdomain.ClearCooldownRequest
 }
 
@@ -161,6 +169,17 @@ func (f *fakeControl) ToggleModel(_ context.Context, providerID, modelID string,
 		return llmdomain.ModelSummary{}, f.toggleModelErr
 	}
 	return f.modelSummary, nil
+}
+
+func (f *fakeControl) UpdateProviderMetadata(_ context.Context, providerID string, update llmdomain.ProviderMetadataUpdate) (llmdomain.ProviderMetadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.metadataCalls = append(f.metadataCalls, updateMetadataCall{providerID: providerID, update: update})
+	if f.updateMetadataErr != nil {
+		return llmdomain.ProviderMetadata{}, f.updateMetadataErr
+	}
+	return f.providerMetadata, nil
 }
 
 func (f *fakeControl) ClearCooldown(_ context.Context, req llmdomain.ClearCooldownRequest) (int, error) {
@@ -196,6 +215,12 @@ func (f *fakeControl) clearCallsCopy() []llmdomain.ClearCooldownRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]llmdomain.ClearCooldownRequest(nil), f.clearCalls...)
+}
+
+func (f *fakeControl) metadataCallsCopy() []updateMetadataCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]updateMetadataCall(nil), f.metadataCalls...)
 }
 
 type pollLoginCall struct {
@@ -402,6 +427,7 @@ func allRoutes() []routeCase {
 		{name: "doctor", method: http.MethodGet, path: "/control/v1/doctor", allow: http.MethodGet, wantValidStatus: http.StatusOK},
 		{name: "events", method: http.MethodGet, path: "/control/v1/events", allow: http.MethodGet, wantValidStatus: http.StatusOK},
 		{name: "toggle provider", method: http.MethodPost, path: "/control/v1/providers/hf/toggle", body: `{"enabled":false}`, allow: http.MethodPost, wantValidStatus: http.StatusOK},
+		{name: "update provider metadata", method: http.MethodPost, path: "/control/v1/providers/hf/metadata", body: `{"display_name":"HF"}`, allow: http.MethodPost, wantValidStatus: http.StatusOK},
 		{name: "toggle model", method: http.MethodPost, path: "/control/v1/models/toggle", body: `{"provider":"hf","model":"Smart","enabled":true}`, allow: http.MethodPost, wantValidStatus: http.StatusOK},
 		{name: "clear cooldowns", method: http.MethodPost, path: "/control/v1/cooldowns/clear", body: `{"zone":"work","provider":"hf"}`, allow: http.MethodPost, wantValidStatus: http.StatusOK},
 		{name: "login start", method: http.MethodPost, path: "/control/v1/login/copilot/start", body: `{"provider":"copilot"}`, allow: http.MethodPost, wantValidStatus: http.StatusOK},
@@ -848,6 +874,136 @@ func TestToggleProviderAndModel(t *testing.T) {
 		assertJSONError(t, rec, http.StatusBadRequest, "invalid request")
 		if calls := f.control.callCount(); calls != 0 {
 			t.Errorf("control calls = %d, want 0", calls)
+		}
+	})
+}
+
+func TestUpdateProviderMetadataEndpoint(t *testing.T) {
+	t.Parallel()
+
+	updatedAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	t.Run("valid body returns provider metadata", func(t *testing.T) {
+		f := newFixture(t)
+		f.control.providerMetadata = llmdomain.ProviderMetadata{
+			Provider: "hf", DisplayName: "Hugging Face", Notes: "preferred", UpdatedAt: updatedAt,
+		}
+		rec := serve(t, f.handler, http.MethodPost, "/control/v1/providers/hf/metadata",
+			`{"display_name":"Hugging Face","notes":"preferred"}`, bearerHeader)
+		assertJSONBody(t, rec,
+			`{"provider":"hf","display_name":"Hugging Face","notes":"preferred","updated_at":"2026-12-24T10:00:00Z"}`)
+		displayName := "Hugging Face"
+		notes := "preferred"
+		want := updateMetadataCall{
+			providerID: "hf",
+			update:     llmdomain.ProviderMetadataUpdate{DisplayName: &displayName, Notes: &notes},
+		}
+		calls := f.control.metadataCallsCopy()
+		if len(calls) != 1 || calls[0].providerID != want.providerID || !reflect.DeepEqual(calls[0].update, want.update) {
+			t.Errorf("UpdateProviderMetadata calls = %+v, want [%+v]", calls, want)
+		}
+	})
+
+	t.Run("single field update leaves omitted field nil", func(t *testing.T) {
+		f := newFixture(t)
+		f.control.providerMetadata = llmdomain.ProviderMetadata{Provider: "hf", Notes: "only notes", UpdatedAt: updatedAt}
+		rec := serve(t, f.handler, http.MethodPost, "/control/v1/providers/hf/metadata", `{"notes":"only notes"}`, bearerHeader)
+		assertJSONBody(t, rec, `{"provider":"hf","notes":"only notes","updated_at":"2026-12-24T10:00:00Z"}`)
+		calls := f.control.metadataCallsCopy()
+		if len(calls) != 1 || calls[0].providerID != "hf" || calls[0].update.DisplayName != nil ||
+			calls[0].update.Notes == nil || *calls[0].update.Notes != "only notes" {
+			t.Errorf("UpdateProviderMetadata calls = %+v, want hf with notes only", calls)
+		}
+	})
+
+	t.Run("strict decode rejects invalid bodies", func(t *testing.T) {
+		bodies := []struct {
+			name string
+			body string
+		}{
+			{name: "empty body", body: ""},
+			{name: "whitespace body", body: " \n\t"},
+			{name: "malformed json", body: "{"},
+			{name: "unknown field", body: `{"display_name":"HF","secret_field":"top-secret"}`},
+			{name: "command field", body: `{"command":"status"}`},
+			{name: "secret field", body: `{"secret":"top-secret"}`},
+			{name: "credential field", body: `{"credential":"top-secret"}`},
+			{name: "base_url field", body: `{"base_url":"https://example.invalid"}`},
+			{name: "zone field", body: `{"zone":"work"}`},
+			{name: "fallbacks field", body: `{"fallbacks":["other"]}`},
+			{name: "trailing json", body: `{"notes":"a"}{"notes":"b"}`},
+			{name: "trailing junk", body: `{"notes":"a"} junk`},
+			{name: "wrong type", body: `{"display_name":123}`},
+			{name: "null body", body: "null"},
+		}
+		for _, tc := range bodies {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t)
+				rec := serve(t, f.handler, http.MethodPost, "/control/v1/providers/hf/metadata", tc.body, bearerHeader)
+				assertJSONError(t, rec, http.StatusBadRequest, "invalid request")
+				if calls := f.control.callCount(); calls != 0 {
+					t.Errorf("control calls = %d, want 0", calls)
+				}
+				if strings.Contains(rec.Body.String(), "top-secret") {
+					t.Errorf("error body echoed request input: %q", rec.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("body over 64 KiB rejected", func(t *testing.T) {
+		f := newFixture(t)
+		big := `{"notes":"` + strings.Repeat("a", 70*1024) + `"}`
+		rec := serve(t, f.handler, http.MethodPost, "/control/v1/providers/hf/metadata", big, bearerHeader)
+		assertJSONError(t, rec, http.StatusBadRequest, "invalid request")
+		if calls := f.control.callCount(); calls != 0 {
+			t.Errorf("control calls = %d, want 0", calls)
+		}
+		if strings.Contains(rec.Body.String(), "aaaa") {
+			t.Errorf("error body echoed oversized input: %q", rec.Body.String())
+		}
+	})
+
+	t.Run("service errors map to fixed statuses", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			setErr     error
+			wantStatus int
+			wantError  string
+			leak       string
+		}{
+			{
+				name:       "provider not found",
+				setErr:     fmt.Errorf("lookup provider metadata: %w", llmdomain.ErrProviderNotFound),
+				wantStatus: http.StatusNotFound,
+				wantError:  "provider not found",
+				leak:       "lookup provider metadata",
+			},
+			{
+				name:       "invalid control request",
+				setErr:     fmt.Errorf("%w: display_name contains invalid characters", llmdomain.ErrInvalidControlRequest),
+				wantStatus: http.StatusBadRequest,
+				wantError:  "invalid request",
+				leak:       "display_name contains",
+			},
+			{
+				name:       "internal error",
+				setErr:     errors.New("metadata db failure secret"),
+				wantStatus: http.StatusInternalServerError,
+				wantError:  "internal error",
+				leak:       "secret",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFixture(t)
+				f.control.updateMetadataErr = tc.setErr
+				rec := serve(t, f.handler, http.MethodPost, "/control/v1/providers/hf/metadata", `{"notes":"hello"}`, bearerHeader)
+				assertJSONError(t, rec, tc.wantStatus, tc.wantError)
+				if strings.Contains(rec.Body.String(), tc.leak) {
+					t.Errorf("error body leaked %q: %q", tc.leak, rec.Body.String())
+				}
+			})
 		}
 	})
 }

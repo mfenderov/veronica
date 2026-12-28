@@ -110,6 +110,7 @@ func (h *handler) routes() {
 	h.mux.HandleFunc("/control/v1/doctor", h.handleDoctor)
 	h.mux.HandleFunc("/control/v1/events", h.handleEvents)
 	h.mux.HandleFunc("/control/v1/providers/{id}/toggle", h.handleToggleProvider)
+	h.mux.HandleFunc("/control/v1/providers/{id}/metadata", h.handleUpdateProviderMetadata)
 	h.mux.HandleFunc("/control/v1/models/toggle", h.handleToggleModel)
 	h.mux.HandleFunc("/control/v1/cooldowns/clear", h.handleClearCooldown)
 	h.mux.HandleFunc("/control/v1/login/copilot/start", h.handleCopilotStart)
@@ -423,6 +424,23 @@ func (h *handler) handleToggleProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
+}
+
+func (h *handler) handleUpdateProviderMetadata(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var update llmdomain.ProviderMetadataUpdate
+	if !decodeJSON(w, r, &update) {
+		writeError(w, http.StatusBadRequest, errInvalidRequest)
+		return
+	}
+	metadata, err := h.control.UpdateProviderMetadata(r.Context(), r.PathValue("id"), update)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, metadata)
 }
 
 func (h *handler) handleToggleModel(w http.ResponseWriter, r *http.Request) {
