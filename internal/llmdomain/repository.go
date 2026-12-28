@@ -42,6 +42,13 @@ type ModelCacheStore interface {
 	ListModelCache(ctx context.Context, provider string) ([]ModelCacheEntry, error)
 }
 
+// ProviderMetadataStore stores operator-provided display metadata for providers.
+type ProviderMetadataStore interface {
+	GetProviderMetadata(ctx context.Context, provider string) (ProviderMetadata, bool, error)
+	SetProviderMetadata(ctx context.Context, meta ProviderMetadata) error
+	ListProviderMetadata(ctx context.Context) ([]ProviderMetadata, error)
+}
+
 // RequestLogStore stores and prunes content-free upstream attempt logs.
 type RequestLogStore interface {
 	InsertRequestLog(ctx context.Context, entry RequestLog) error

@@ -17,6 +17,15 @@ func TestServiceDTOJSONRoundTrip(t *testing.T) {
 	cost := 0.25
 	zone := ZoneSummary{Name: "work", Default: true, Providers: []string{"copilot"}, Aliases: []string{"fast"}}
 	provider := ProviderSummary{ID: "copilot", Dialect: "openai", Zone: "work", Enabled: true}
+	namedProvider := ProviderSummary{
+		ID: "copilot", DisplayName: "GitHub Copilot", Dialect: "openai", Zone: "work", Enabled: true,
+	}
+	displayName := "GitHub Copilot"
+	notes := "Preferred provider"
+	metadata := ProviderMetadata{
+		Provider: "copilot", DisplayName: "GitHub Copilot", Notes: "Preferred provider", UpdatedAt: ts,
+	}
+	metadataUpdate := ProviderMetadataUpdate{DisplayName: &displayName, Notes: &notes}
 	model := ModelSummary{Provider: "copilot", ModelID: "gpt-5", DisplayName: "GPT-5", Zone: "work", Enabled: true}
 	cooldown := Cooldown{
 		Zone: "work", Provider: "copilot", TokenDigest: "digest-1", ModelID: "gpt-5",
@@ -43,6 +52,31 @@ func TestServiceDTOJSONRoundTrip(t *testing.T) {
 			name:     "ProviderSummary",
 			value:    provider,
 			wantKeys: []string{"id", "dialect", "zone", "enabled"},
+		},
+		{
+			name:     "ProviderSummaryWithDisplayName",
+			value:    namedProvider,
+			wantKeys: []string{"id", "display_name", "dialect", "zone", "enabled"},
+		},
+		{
+			name:     "ProviderMetadata",
+			value:    metadata,
+			wantKeys: []string{"provider", "display_name", "notes", "updated_at"},
+		},
+		{
+			name:     "ProviderMetadataOptionalFieldsOmitted",
+			value:    ProviderMetadata{Provider: "copilot", UpdatedAt: ts},
+			wantKeys: []string{"provider", "updated_at"},
+		},
+		{
+			name:     "ProviderMetadataUpdate",
+			value:    metadataUpdate,
+			wantKeys: []string{"display_name", "notes"},
+		},
+		{
+			name:     "ProviderMetadataUpdateNilFieldsOmitted",
+			value:    ProviderMetadataUpdate{},
+			wantKeys: []string{},
 		},
 		{
 			name:     "ModelSummary",
@@ -277,12 +311,40 @@ func (fakeEventStream) SubscribeEvents(context.Context) (<-chan RequestEvent, er
 	return ch, nil
 }
 
+type fakeProviderMetadataStore struct{}
+
+func (fakeProviderMetadataStore) GetProviderMetadata(context.Context, string) (ProviderMetadata, bool, error) {
+	return ProviderMetadata{}, false, nil
+}
+func (fakeProviderMetadataStore) SetProviderMetadata(context.Context, ProviderMetadata) error {
+	return nil
+}
+func (fakeProviderMetadataStore) ListProviderMetadata(context.Context) ([]ProviderMetadata, error) {
+	return nil, nil
+}
+
 var (
-	_ ReadService     = fakeReadService{}
-	_ ControlService  = fakeControlService{}
-	_ AuthFlowService = fakeAuthFlowService{}
-	_ EventStream     = fakeEventStream{}
+	_ ReadService           = fakeReadService{}
+	_ ControlService        = fakeControlService{}
+	_ AuthFlowService       = fakeAuthFlowService{}
+	_ EventStream           = fakeEventStream{}
+	_ ProviderMetadataStore = fakeProviderMetadataStore{}
 )
+
+func TestFakeProviderMetadataStoreSatisfiesInterface(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := ProviderMetadataStore(fakeProviderMetadataStore{})
+	if _, ok, err := store.GetProviderMetadata(ctx, "copilot"); err != nil || ok {
+		t.Errorf("GetProviderMetadata() = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	if err := store.SetProviderMetadata(ctx, ProviderMetadata{Provider: "copilot"}); err != nil {
+		t.Errorf("SetProviderMetadata() error = %v", err)
+	}
+	if _, err := store.ListProviderMetadata(ctx); err != nil {
+		t.Errorf("ListProviderMetadata() error = %v", err)
+	}
+}
 
 func TestFakeServicesSatisfyInterfaces(t *testing.T) {
 	t.Parallel()

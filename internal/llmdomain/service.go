@@ -45,10 +45,25 @@ type StatusSnapshot struct {
 
 // ProviderSummary describes one configured provider and its runtime state.
 type ProviderSummary struct {
-	ID      string `json:"id"`
-	Dialect string `json:"dialect"`
-	Zone    Zone   `json:"zone"`
-	Enabled bool   `json:"enabled"`
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name,omitempty"`
+	Dialect     string `json:"dialect"`
+	Zone        Zone   `json:"zone"`
+	Enabled     bool   `json:"enabled"`
+}
+
+// ProviderMetadata stores operator-provided display metadata for one provider.
+type ProviderMetadata struct {
+	Provider    string    `json:"provider"`
+	DisplayName string    `json:"display_name,omitempty"`
+	Notes       string    `json:"notes,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// ProviderMetadataUpdate sets optional provider metadata fields.
+type ProviderMetadataUpdate struct {
+	DisplayName *string `json:"display_name,omitempty"`
+	Notes       *string `json:"notes,omitempty"`
 }
 
 // ModelSummary describes one discovered model and its runtime state.
