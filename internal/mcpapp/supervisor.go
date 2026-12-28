@@ -8,7 +8,17 @@ import (
 	"github.com/mfenderov/veronica/internal/supervisor"
 )
 
+const (
+	supervisorReadyTimeout = 75 * time.Second
+	supervisorDrainTimeout = 45 * time.Second
+	supervisorRestartDelay = time.Second
+)
+
 func runSupervisor(cfgPath string) error {
+	return runSupervisorWithHooks(cfgPath, LLMOptions{}, nil)
+}
+
+func runSupervisorWithHooks(cfgPath string, llmOpts LLMOptions, _ LLMHooks) error {
 	if cfgPath == "" {
 		cfgPath, _ = defaultPaths()
 	}
@@ -24,13 +34,28 @@ func runSupervisor(cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	return supervisor.Run(supervisor.Config{
+	return supervisor.Run(supervisorConfig(cfg, cfgPath, execPath, pidPath, llmOpts))
+}
+
+func supervisorConfig(cfg *config.Config, cfgPath, execPath, pidPath string, llmOpts LLMOptions) supervisor.Config {
+	return supervisor.Config{
 		ListenAddr:   cfg.Server.Addr,
 		PidPath:      pidPath,
 		ExecPath:     execPath,
-		WorkerArgs:   []string{"serve", "--worker", "--config", cfgPath},
-		ReadyTimeout: 60 * time.Second,
-		DrainTimeout: 15 * time.Second,
-		RestartDelay: time.Second,
-	})
+		WorkerArgs:   buildWorkerArgs(cfgPath, llmOpts),
+		ReadyTimeout: supervisorReadyTimeout,
+		DrainTimeout: supervisorDrainTimeout,
+		RestartDelay: supervisorRestartDelay,
+	}
+}
+
+func buildWorkerArgs(cfgPath string, llmOpts LLMOptions) []string {
+	args := []string{"serve", "--worker", "--config", cfgPath}
+	if llmOpts.Keystore != "" {
+		args = append(args, "--keystore", llmOpts.Keystore)
+	}
+	if llmOpts.KeyFile != "" {
+		args = append(args, "--key-file", llmOpts.KeyFile)
+	}
+	return args
 }

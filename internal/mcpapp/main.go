@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -44,30 +42,7 @@ func (f *downstreamFactory) CreateClient(ctx context.Context, cfg domain.ModuleC
 
 // NewRootCmd builds the root Veronica MCP gateway command with its subcommands.
 func NewRootCmd(version string) *cobra.Command {
-	var endpoint string
-
-	rootCmd := &cobra.Command{
-		Use:   "veronica",
-		Short: "Veronica — Autonomous Local MCP Gateway & Dynamic Tool Pod",
-		Long:  "Veronica is an autonomous local MCP gateway and dynamic tool pod that unifies MCP tool administration across AI coding assistants.",
-		CompletionOptions: cobra.CompletionOptions{
-			DisableDefaultCmd: true,
-		},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDefaultApp(endpoint)
-		},
-	}
-
-	rootCmd.Flags().StringVarP(&endpoint, "endpoint", "e", "http://localhost:9090/sse", "Veronica gateway SSE endpoint URL")
-
-	rootCmd.AddCommand(NewServeCmd(version))
-	rootCmd.AddCommand(NewUpgradeCmd())
-	rootCmd.AddCommand(NewListCmd())
-	rootCmd.AddCommand(NewVersionCmd(version))
-	rootCmd.AddCommand(NewTUICmd())
-	rootCmd.AddCommand(NewDoctorCmd())
-	rootCmd.AddCommand(NewInstallServiceCmd())
-	return rootCmd
+	return NewRootCmdWithHooks(version, nil)
 }
 
 func defaultPaths() (string, string) {
@@ -130,127 +105,19 @@ func setupApp(cfgPath string) (*appContext, error) {
 
 // NewServeCmd builds the "serve" command that starts the gateway or its supervisor.
 func NewServeCmd(version string) *cobra.Command {
-	var cfgPath string
-	var stdioMode bool
-	var workerMode bool
-
-	cmd := &cobra.Command{
-		Use:   "serve",
-		Short: "Start the Veronica MCP gateway server",
-		Long:  "Start the Veronica MCP gateway server in HTTP/SSE daemon mode (default) or stdio mode for direct client integration.",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if !stdioMode && !workerMode {
-				return runSupervisor(cfgPath)
-			}
-			app, err := setupApp(cfgPath)
-			if err != nil {
-				return err
-			}
-			if workerMode {
-				fmt.Printf("[veronica] worker starting (version %s)\n", version)
-			}
-			return runServer(app, stdioMode)
-		},
-	}
-
-	cmd.Flags().StringVarP(&cfgPath, "config", "c", "", "path to config file (default: ~/.config/veronica/config.yaml)")
-	cmd.Flags().BoolVar(&stdioMode, "stdio", false, "run MCP gateway over stdio instead of HTTP/SSE")
-	cmd.Flags().BoolVar(&workerMode, "worker", false, "run as an internal worker process")
-	_ = cmd.Flags().MarkHidden("worker")
-	return cmd
+	return NewServeCmdWithHooks(version, nil)
 }
 
 func runServer(app *appContext, stdioMode bool) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	warnMissingPrerequisites(app.cfg.Modules, exec.LookPath, os.Stderr)
-
-	mountAllModules(ctx, app.cfg, app.factory, app.reg, stdioMode)
-	startSupervisor(ctx, app.metaHandler, meta.DefaultSupervisorConfig())
-
-	upstream := transport.NewUpstreamServer(app.reg)
-	upstream.SetToolDiscovery(app.cfg.Server.ToolDiscovery)
-	registerMetaTools(upstream, app.metaHandler, app.cfg, app.cfgPath)
-
-	if stdioMode {
-		return upstream.ServeStdio()
-	}
-	return runHTTPServer(app, upstream, cancel)
-}
-
-func runHTTPServer(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc) error {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigChan)
-	return serveHTTP(app, upstream, cancel, sigChan)
+	return runServerWithHooks(app, stdioMode, nil, LLMOptions{})
 }
 
 func serveHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, signals <-chan os.Signal) error {
-	handler, err := buildGatewayHandler(upstream, app.cfg.Server)
-	if err != nil {
-		return fmt.Errorf("failed to configure gateway handler: %w", err)
-	}
-
-	ln, err := supervisor.WorkerListener(app.cfg.Server.Addr)
-	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", app.cfg.Server.Addr, err)
-	}
-
-	tracker := supervisor.NewConnTracker()
-	serveErr := make(chan error, 1)
-	go func() {
-		serveErr <- upstream.ServeListenerWithConnState(ln, handler, tracker.ConnState)
-	}()
-
-	fmt.Printf("[veronica] 🛰️ Veronica gateway listening on %s/sse\n", app.cfg.Server.Addr)
-	if err := supervisor.NotifyReady(); err != nil {
-		_ = upstream.Close()
-		_ = ln.Close()
-		if serveErr := <-serveErr; serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
-			return errors.Join(fmt.Errorf("failed to signal readiness: %w", err), serveErr)
-		}
-		return fmt.Errorf("failed to signal readiness: %w", err)
-	}
-
-	select {
-	case err := <-serveErr:
-		return err
-	case <-signals:
-		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr, tracker)
-	case <-supervisor.WatchParentLoss():
-		return drainAndServeHTTP(app, upstream, cancel, ln, serveErr, tracker)
-	}
-}
-
-func drainAndServeHTTP(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, ln net.Listener, serveErr <-chan error, tracker *supervisor.ConnTracker) error {
-	fmt.Println("\n[veronica] Shutting down...")
-	_ = ln.Close()
-	err := <-serveErr
-	drainGateway(app, upstream, cancel, tracker)
-	if err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
-	}
-	return nil
+	return serveHTTPWithHooks(app, upstream, cancel, signals, llmWorkerState{})
 }
 
 func drainGateway(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, tracker *supervisor.ConnTracker) {
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), workerDrainTimeout)
-	defer shutdownCancel()
-
-	upstream.CloseSSESessions()
-	if tracker != nil {
-		_ = tracker.WaitIdle(shutdownCtx)
-	}
-	if err := upstream.Shutdown(shutdownCtx); err != nil && !errors.Is(err, net.ErrClosed) {
-		_ = upstream.Close()
-	}
-	for _, mod := range app.reg.ListModules() {
-		if downstream := app.reg.GetClient(mod.Name); downstream != nil {
-			_ = downstream.Stop(shutdownCtx)
-		}
-	}
-	cancel()
+	drainGatewayWithHooks(app, upstream, cancel, tracker, nil)
 }
 
 func buildGatewayHandler(upstream *transport.UpstreamServer, cfg config.ServerConfig) (http.Handler, error) {

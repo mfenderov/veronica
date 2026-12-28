@@ -42,6 +42,14 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("mcpapp", "internal/mcpapp").
 			MayOnlyImport("internal/auth", "internal/client", "internal/config", "internal/domain", "internal/httpkit", "internal/meta", "internal/registry", "internal/supervisor", "internal/transport", "internal/tui"),
 
+		// MCP-only binary composes mcpapp and supervisor without LLM dependencies
+		goarch.Layer("veronica-mcp", "cmd/veronica-mcp").
+			MayOnlyImport("internal/mcpapp", "internal/supervisor"),
+
+		// Unified binary composes MCP, LLM CLI, and meta-tools
+		goarch.Layer("veronica", "cmd/veronica").
+			MayOnlyImport("internal/llmcli", "internal/llmmeta", "internal/mcpapp", "internal/supervisor", "internal/transport"),
+
 		// Transports connect downstream and upstream MCPs
 		goarch.Layer("transport", "internal/transport").
 			MayOnlyImport("internal/domain", "internal/registry", "internal/auth", "internal/httpkit"),
