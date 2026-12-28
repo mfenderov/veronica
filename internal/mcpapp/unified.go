@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mfenderov/veronica/internal/auth"
 	"github.com/mfenderov/veronica/internal/config"
 	"github.com/mfenderov/veronica/internal/httpkit"
 	"github.com/mfenderov/veronica/internal/meta"
@@ -21,14 +22,21 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const workerLLMDrainTimeout = 35 * time.Second
+// workerLLMDrainTimeout bounds the LLM drain phase of the 44s worker drain
+// budget: 30s LLM drain + 2s engine abort wait + 10s MCP drain (main.go
+// workerDrainTimeout) + 2s llmcli checkpoint < 45s supervisor DrainTimeout.
+const workerLLMDrainTimeout = 30 * time.Second
 
 var llmRoutePatterns = []string{"/v1/", "/z/", "/control/v1/", "/healthz", "/readyz"}
 
-// LLMOptions carries LLM keystore selection from CLI flags to the LLM runtime hook.
+// LLMOptions carries LLM runtime settings from CLI flags and the unified
+// listener configuration. ListenAddr and GatewayToken are populated by mcpapp
+// from config.yaml server settings; GatewayToken must never be logged.
 type LLMOptions struct {
-	Keystore string
-	KeyFile  string
+	Keystore     string
+	KeyFile      string
+	ListenAddr   string
+	GatewayToken string
 }
 
 // LLMRuntime is the optional LLM gateway runtime mounted behind the outer mux.
@@ -150,19 +158,41 @@ func prepareMCPServer(ctx context.Context, app *appContext, quiet bool) *transpo
 	return upstream
 }
 
+type listenerAuth struct {
+	requiresAuth bool
+	gatewayToken string
+}
+
 func initializeLLMState(ctx context.Context, app *appContext, hooks LLMHooks, llmOpts LLMOptions, forHTTP bool) (llmWorkerState, error) {
 	if hooks == nil {
 		return llmWorkerState{}, nil
 	}
 	requiresAuth := false
 	if forHTTP {
-		var err error
-		requiresAuth, err = config.RequiresGatewayAuth(app.cfg.Server.Addr)
+		resolved, err := resolveListenerAuth(app.cfg.Server)
 		if err != nil {
-			return llmWorkerState{}, fmt.Errorf("failed to configure gateway handler: %w", err)
+			return llmWorkerState{}, err
 		}
+		requiresAuth = resolved.requiresAuth
+		llmOpts.ListenAddr = app.cfg.Server.Addr
+		llmOpts.GatewayToken = resolved.gatewayToken
 	}
 	return prepareLLMState(ctx, app.cfgPath, hooks, llmOpts, requiresAuth, os.Stderr), nil
+}
+
+func resolveListenerAuth(server config.ServerConfig) (listenerAuth, error) {
+	requiresAuth, err := config.RequiresGatewayAuth(server.Addr)
+	if err != nil {
+		return listenerAuth{}, fmt.Errorf("failed to configure gateway handler: %w", err)
+	}
+	token, loadErr := auth.LoadGatewayToken(server.AuthTokenFile)
+	if loadErr != nil {
+		if requiresAuth {
+			return listenerAuth{}, fmt.Errorf("failed to configure gateway handler: failed to load gateway token: %w", loadErr)
+		}
+		token = ""
+	}
+	return listenerAuth{requiresAuth: requiresAuth, gatewayToken: token}, nil
 }
 
 func serveMode(app *appContext, upstream *transport.UpstreamServer, cancel context.CancelFunc, stdioMode bool, state llmWorkerState) error {
@@ -311,7 +341,9 @@ func drainLLMRuntime(runtime LLMRuntime) {
 	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), workerLLMDrainTimeout)
 	defer drainCancel()
-	_ = runtime.Drain(drainCtx)
+	if err := runtime.Drain(drainCtx); err != nil {
+		logLLMWarning(os.Stderr, "drain LLM runtime", err)
+	}
 	runtime.Shutdown()
 }
 
@@ -346,7 +378,7 @@ func closeLLMRuntime(runtime LLMRuntime) {
 		return
 	}
 	if err := runtime.Close(); err != nil {
-		logLLMRuntimeCloseError(os.Stderr, err)
+		logLLMWarning(os.Stderr, "close LLM runtime", err)
 	}
 }
 
@@ -354,8 +386,8 @@ func logLLMStartupError(w io.Writer, err error) {
 	fmt.Fprintf(w, "[veronica] LLM startup failed: %v\n", err)
 }
 
-func logLLMRuntimeCloseError(w io.Writer, err error) {
-	fmt.Fprintf(w, "[veronica] Warn: close LLM runtime: %v\n", err)
+func logLLMWarning(w io.Writer, action string, err error) {
+	fmt.Fprintf(w, "[veronica] Warn: %s: %v\n", action, err)
 }
 
 func buildUnifiedHandler(mcpHandler, llmHandler http.Handler) http.Handler {

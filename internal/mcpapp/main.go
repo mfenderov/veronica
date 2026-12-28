@@ -30,6 +30,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// workerDrainTimeout bounds MCP drain after the LLM drain finishes; see
+// unified.go workerLLMDrainTimeout for the full 44s < 45s supervisor budget.
 const workerDrainTimeout = 10 * time.Second
 
 type downstreamFactory struct {

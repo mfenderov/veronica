@@ -11,7 +11,9 @@ import (
 
 const (
 	defaultDrainGrace = 30 * time.Second
-	drainAbortWait    = 5 * time.Second
+	// drainAbortWait bounds the safety wait after aborting streams at grace or
+	// caller deadline end; part of the 44s worker drain budget.
+	drainAbortWait = 2 * time.Second
 )
 
 func drainGraceOrDefault(grace time.Duration) time.Duration {
@@ -102,17 +104,17 @@ func (r *streamRegistry) abortAll() {
 	}
 }
 
-// Drain rejects new messages and count_tokens requests, waits up to the
-// configured drain grace for active committed streams to complete, then aborts
-// any remaining streams.
+// Drain rejects new messages and count_tokens requests, waits for active
+// committed streams up to the configured drain grace or the caller context
+// deadline (whichever comes first), then aborts any remaining streams.
 func (e *Engine) Drain(ctx context.Context) error {
 	e.draining.Store(true)
 	if e.streams.count() == 0 {
 		return nil
 	}
-	graceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.drainGrace)
+	waitCtx, cancel := context.WithTimeout(ctx, e.drainGrace)
 	defer cancel()
-	if e.streams.waitIdle(graceCtx) {
+	if e.streams.waitIdle(waitCtx) {
 		return nil
 	}
 	e.streams.abortAll()

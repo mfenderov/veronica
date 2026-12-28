@@ -22,11 +22,13 @@ func (h unifiedHook) StartRuntime(ctx context.Context, cfgPath string, opts mcpa
 	dir := filepath.Dir(cfgPath)
 	llmPath := filepath.Join(dir, "llm.yaml")
 	rt, err := llmcli.BuildServeRuntime(ctx, llmcli.ServeOptions{
-		ConfigDir:  dir,
-		ConfigPath: llmPath,
-		Keystore:   opts.Keystore,
-		KeyFile:    opts.KeyFile,
-		Version:    h.version,
+		ConfigDir:    dir,
+		ConfigPath:   llmPath,
+		Keystore:     opts.Keystore,
+		KeyFile:      opts.KeyFile,
+		Version:      h.version,
+		ListenerAddr: opts.ListenAddr,
+		GatewayToken: opts.GatewayToken,
 	})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

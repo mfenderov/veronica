@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/mfenderov/veronica/internal/auth"
 	"github.com/mfenderov/veronica/internal/llmcli"
 	"github.com/mfenderov/veronica/internal/mcpapp"
 	"github.com/mfenderov/veronica/internal/registry"
@@ -223,6 +226,128 @@ providers:
 		t.Fatalf("worker lock still held after Close: %v", err)
 	}
 	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+}
+
+func TestUnifiedHookForwardsUnifiedListenerAuth(t *testing.T) {
+	t.Run("non-loopback listener uses gateway token", func(t *testing.T) {
+		t.Setenv(auth.GatewayTokenEnv, "")
+		dir := t.TempDir()
+		tokenPath := filepath.Join(dir, "gateway.token")
+		if err := os.WriteFile(tokenPath, []byte("unified-gw-token\n"), 0o600); err != nil {
+			t.Fatalf("write gateway token: %v", err)
+		}
+		writeUnifiedConfig(t, filepath.Join(dir, "config.yaml"), fmt.Sprintf("server:\n  addr: 0.0.0.0:9090\n  auth_token_file: %s\n", tokenPath))
+		writeUnifiedLLMConfig(t, dir, "127.0.0.1:9092")
+		keyPath := writeUnifiedTestKey(t, dir)
+
+		hook := unifiedHook{version: "v-test"}
+		runtime, err := hook.StartRuntime(t.Context(), filepath.Join(dir, "config.yaml"), mcpapp.LLMOptions{
+			Keystore:     "key-file",
+			KeyFile:      keyPath,
+			ListenAddr:   "0.0.0.0:9090",
+			GatewayToken: "unified-gw-token",
+		})
+		if err != nil {
+			t.Fatalf("StartRuntime: %v", err)
+		}
+		if runtime == nil {
+			t.Fatal("StartRuntime runtime = nil, want healthy runtime")
+		}
+		t.Cleanup(func() {
+			runtime.Shutdown()
+			_ = runtime.Close()
+		})
+		if err := runtime.CommitToken(); err != nil {
+			t.Fatalf("CommitToken: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "control.token")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("control.token created for non-loopback unified runtime: %v", statErr)
+		}
+		readyNoAuth := httptest.NewRecorder()
+		runtime.Handler().ServeHTTP(readyNoAuth, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/readyz", http.NoBody))
+		if readyNoAuth.Code != http.StatusUnauthorized {
+			t.Fatalf("non-loopback unified /readyz without auth status = %d, want 401", readyNoAuth.Code)
+		}
+		readyAuth := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/readyz", http.NoBody)
+		req.Header.Set("Authorization", "Bearer unified-gw-token")
+		runtime.Handler().ServeHTTP(readyAuth, req)
+		if readyAuth.Code != http.StatusOK {
+			t.Fatalf("non-loopback unified /readyz with gateway token status = %d, want 200 (body %s)", readyAuth.Code, readyAuth.Body.String())
+		}
+	})
+
+	t.Run("loopback listener overrides non-loopback llm.yaml", func(t *testing.T) {
+		t.Setenv(auth.GatewayTokenEnv, "")
+		dir := t.TempDir()
+		writeUnifiedConfig(t, filepath.Join(dir, "config.yaml"), "server:\n  addr: 127.0.0.1:9090\n")
+		writeUnifiedLLMConfig(t, dir, "0.0.0.0:9092")
+		keyPath := writeUnifiedTestKey(t, dir)
+
+		hook := unifiedHook{version: "v-test"}
+		runtime, err := hook.StartRuntime(t.Context(), filepath.Join(dir, "config.yaml"), mcpapp.LLMOptions{
+			Keystore:   "key-file",
+			KeyFile:    keyPath,
+			ListenAddr: "127.0.0.1:9090",
+		})
+		if err != nil {
+			t.Fatalf("StartRuntime: %v", err)
+		}
+		if runtime == nil {
+			t.Fatal("StartRuntime runtime = nil, want healthy runtime")
+		}
+		t.Cleanup(func() {
+			runtime.Shutdown()
+			_ = runtime.Close()
+		})
+		if err := runtime.CommitToken(); err != nil {
+			t.Fatalf("CommitToken: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "control.token")); statErr != nil {
+			t.Fatalf("loopback unified runtime did not write control.token: %v", statErr)
+		}
+		ready := httptest.NewRecorder()
+		runtime.Handler().ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/readyz", http.NoBody))
+		if ready.Code != http.StatusOK {
+			t.Fatalf("loopback unified /readyz without auth status = %d, want 200 (body %s)", ready.Code, ready.Body.String())
+		}
+	})
+}
+
+func writeUnifiedConfig(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", filepath.Base(path), err)
+	}
+}
+
+func writeUnifiedLLMConfig(t *testing.T, dir, addr string) {
+	t.Helper()
+	writeUnifiedConfig(t, filepath.Join(dir, "llm.yaml"), fmt.Sprintf(`server:
+  addr: %q
+zones:
+  work: {}
+providers:
+  hf:
+    dialect: anthropiccompat
+    zone: work
+    base_url: https://example.com
+    credential:
+      secret: api_key
+`, addr))
+}
+
+func writeUnifiedTestKey(t *testing.T, dir string) string {
+	t.Helper()
+	keyPath := filepath.Join(dir, "key.bin")
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	if err := os.WriteFile(keyPath, key, 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+	return keyPath
 }
 
 func TestUnifiedRuntimeNilHooksAreSafe(t *testing.T) {

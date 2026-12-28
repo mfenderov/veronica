@@ -357,6 +357,8 @@ func (e *Engine) UpdateProviderMetadata(ctx context.Context, providerID string, 
 	if e.providerMetadata == nil {
 		return llmdomain.ProviderMetadata{}, errProviderMetadataNotConfigured
 	}
+	e.metadataMu.Lock()
+	defer e.metadataMu.Unlock()
 	current, err := e.loadProviderMetadata(ctx, providerID)
 	if err != nil {
 		return llmdomain.ProviderMetadata{}, err

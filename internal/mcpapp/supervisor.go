@@ -10,6 +10,8 @@ import (
 
 const (
 	supervisorReadyTimeout = 75 * time.Second
+	// supervisorDrainTimeout must exceed the worker drain budget:
+	// 30s LLM drain + 2s engine abort wait + 10s MCP drain + 2s checkpoint = 44s.
 	supervisorDrainTimeout = 45 * time.Second
 	supervisorRestartDelay = time.Second
 )

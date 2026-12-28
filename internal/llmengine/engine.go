@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -71,6 +72,7 @@ type Engine struct {
 	cooldowns           llmdomain.CooldownStore
 	runtimeState        llmdomain.RuntimeStateStore
 	providerMetadata    llmdomain.ProviderMetadataStore
+	metadataMu          sync.Mutex
 	events              *eventHub
 	now                 func() time.Time
 	maxBodyBytes        int64

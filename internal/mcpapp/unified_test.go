@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -278,6 +279,9 @@ func TestInitializeLLMStateRequiresValidAddrAndSkipsNilHooks(t *testing.T) {
 		if hooks.startCalls.Load() != 1 {
 			t.Fatalf("StartRuntime calls = %d, want 1", hooks.startCalls.Load())
 		}
+		if hooks.gotOpts != (LLMOptions{}) {
+			t.Fatalf("stdio StartRuntime opts = %+v, want zero listener auth", hooks.gotOpts)
+		}
 	})
 
 	t.Run("missing llm config", func(t *testing.T) {
@@ -296,10 +300,146 @@ func TestInitializeLLMStateRequiresValidAddrAndSkipsNilHooks(t *testing.T) {
 		if hooks.startCalls.Load() != 1 {
 			t.Fatalf("StartRuntime calls = %d, want 1", hooks.startCalls.Load())
 		}
-		if hooks.gotCfgPath != "/cfg/config.yaml" || hooks.gotOpts != (LLMOptions{Keystore: "key-file"}) {
+		if hooks.gotCfgPath != "/cfg/config.yaml" || hooks.gotOpts != (LLMOptions{Keystore: "key-file", ListenAddr: "127.0.0.1:9090"}) {
 			t.Fatalf("StartRuntime got cfgPath=%q opts=%+v", hooks.gotCfgPath, hooks.gotOpts)
 		}
 	})
+}
+
+func TestInitializeLLMStatePassesUnifiedListenerAuth(t *testing.T) {
+	t.Run("non-loopback resolves auth_token_file token", func(t *testing.T) {
+		t.Setenv(auth.GatewayTokenEnv, "")
+		dir := t.TempDir()
+		tokenPath := filepath.Join(dir, "gateway.token")
+		if err := os.WriteFile(tokenPath, []byte("file-gw-token\n"), 0o600); err != nil {
+			t.Fatalf("write token file: %v", err)
+		}
+		hooks := &fakeHooks{}
+		app := &appContext{
+			cfg:     &config.Config{Server: config.ServerConfig{Addr: "0.0.0.0:9090", AuthTokenFile: tokenPath}},
+			cfgPath: filepath.Join(dir, "config.yaml"),
+		}
+		state, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{Keystore: "key-file", KeyFile: "/keys/key.bin"}, true)
+		if err != nil {
+			t.Fatalf("initializeLLMState error = %v", err)
+		}
+		if state.handler != nil || state.runtime != nil {
+			t.Fatalf("state = %+v, want zero state from fakeHooks", state)
+		}
+		if hooks.startCalls.Load() != 1 {
+			t.Fatalf("StartRuntime calls = %d, want 1", hooks.startCalls.Load())
+		}
+		want := LLMOptions{Keystore: "key-file", KeyFile: "/keys/key.bin", ListenAddr: "0.0.0.0:9090", GatewayToken: "file-gw-token"}
+		if hooks.gotOpts != want {
+			t.Fatalf("StartRuntime opts = %+v, want %+v", hooks.gotOpts, want)
+		}
+	})
+
+	t.Run("loopback ignores missing token file", func(t *testing.T) {
+		t.Setenv(auth.GatewayTokenEnv, "")
+		hooks := &fakeHooks{}
+		app := &appContext{
+			cfg:     &config.Config{Server: config.ServerConfig{Addr: "127.0.0.1:9090", AuthTokenFile: "/missing/gateway.token"}},
+			cfgPath: "/cfg/config.yaml",
+		}
+		if _, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{Keystore: "keychain"}, true); err != nil {
+			t.Fatalf("initializeLLMState error = %v", err)
+		}
+		want := LLMOptions{Keystore: "keychain", ListenAddr: "127.0.0.1:9090"}
+		if hooks.gotOpts != want {
+			t.Fatalf("StartRuntime opts = %+v, want %+v", hooks.gotOpts, want)
+		}
+	})
+
+	t.Run("loopback forwards loadable env token", func(t *testing.T) {
+		t.Setenv(auth.GatewayTokenEnv, "env-gw-token")
+		hooks := &fakeHooks{}
+		app := &appContext{
+			cfg:     &config.Config{Server: config.ServerConfig{Addr: "localhost:9090"}},
+			cfgPath: "/cfg/config.yaml",
+		}
+		if _, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{}, true); err != nil {
+			t.Fatalf("initializeLLMState error = %v", err)
+		}
+		want := LLMOptions{ListenAddr: "localhost:9090", GatewayToken: "env-gw-token"}
+		if hooks.gotOpts != want {
+			t.Fatalf("StartRuntime opts = %+v, want %+v", hooks.gotOpts, want)
+		}
+	})
+
+	t.Run("non-loopback missing token fails before runtime start", func(t *testing.T) {
+		t.Setenv(auth.GatewayTokenEnv, "")
+		hooks := &fakeHooks{}
+		app := &appContext{
+			cfg:     &config.Config{Server: config.ServerConfig{Addr: "0.0.0.0:9090"}},
+			cfgPath: "/cfg/config.yaml",
+		}
+		_, err := initializeLLMState(t.Context(), app, hooks, LLMOptions{}, true)
+		if err == nil || !strings.Contains(err.Error(), "gateway token") {
+			t.Fatalf("initializeLLMState error = %v, want gateway token error", err)
+		}
+		if hooks.startCalls.Load() != 0 {
+			t.Fatalf("StartRuntime calls = %d, want 0", hooks.startCalls.Load())
+		}
+	})
+}
+
+func TestUnifiedNonLoopbackMCPBearerAuthWrapsOnlyMCP(t *testing.T) {
+	t.Setenv(auth.GatewayTokenEnv, "")
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "gateway.token")
+	if err := os.WriteFile(tokenPath, []byte("mcp-gateway-token\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	upstream := transport.NewUpstreamServer(registry.New())
+	mcpHandler, err := buildGatewayHandler(upstream, config.ServerConfig{Addr: "0.0.0.0:9090", AuthTokenFile: tokenPath})
+	if err != nil {
+		t.Fatalf("buildGatewayHandler: %v", err)
+	}
+	llm := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer zone-token" {
+			http.Error(w, "llm auth required", http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, "llm")
+	})
+	unified := buildUnifiedHandler(mcpHandler, llm)
+
+	llmReq := httptest.NewRequest(http.MethodPost, "http://gateway.test/v1/messages", http.NoBody)
+	llmReq.Header.Set("Authorization", "Bearer zone-token")
+	llmRec := httptest.NewRecorder()
+	unified.ServeHTTP(llmRec, llmReq)
+	if llmRec.Code != http.StatusOK || llmRec.Body.String() != "llm" {
+		t.Fatalf("LLM route with zone token: status=%d body=%q, want 200 llm", llmRec.Code, llmRec.Body.String())
+	}
+
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{name: "missing bearer"},
+		{name: "zone token instead of MCP gateway token", header: "Bearer zone-token"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://gateway.test/mcp", strings.NewReader(initializeRequestPayload))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.header != "" {
+			req.Header.Set("Authorization", tc.header)
+		}
+		rec := httptest.NewRecorder()
+		unified.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: MCP status = %d, want 401", tc.name, rec.Code)
+		}
+	}
+
+	mcpReq := httptest.NewRequest(http.MethodPost, "http://gateway.test/mcp", strings.NewReader(initializeRequestPayload))
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Authorization", "Bearer mcp-gateway-token")
+	mcpRec := httptest.NewRecorder()
+	unified.ServeHTTP(mcpRec, mcpReq)
+	if mcpRec.Code != http.StatusOK {
+		t.Fatalf("MCP route with gateway token status = %d, want 200", mcpRec.Code)
+	}
 }
 
 func TestServeHTTPWithHooksHealthyCommitsRegistersAndDrains(t *testing.T) {

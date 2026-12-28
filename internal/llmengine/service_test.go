@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -846,6 +847,75 @@ func newMetadataHarness(t *testing.T) (*harness, *fakeProviderMetadataStore) {
 	store := newFakeProviderMetadataStore()
 	h := newHarness(t, func(cfg *Config) { cfg.ProviderMetadata = store })
 	return h, store
+}
+
+type yieldingProviderMetadataStore struct {
+	mu    sync.Mutex
+	meta  llmdomain.ProviderMetadata
+	found bool
+}
+
+func (s *yieldingProviderMetadataStore) GetProviderMetadata(_ context.Context, provider string) (llmdomain.ProviderMetadata, bool, error) {
+	runtime.Gosched()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta := s.meta
+	meta.Provider = provider
+	return meta, s.found, nil
+}
+
+func (s *yieldingProviderMetadataStore) SetProviderMetadata(_ context.Context, meta llmdomain.ProviderMetadata) error {
+	runtime.Gosched()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta = meta
+	s.found = true
+	return nil
+}
+
+func (s *yieldingProviderMetadataStore) ListProviderMetadata(context.Context) ([]llmdomain.ProviderMetadata, error) {
+	return nil, nil
+}
+
+func TestUpdateProviderMetadataConcurrentPartialUpdatesDoNotLoseFields(t *testing.T) {
+	t.Parallel()
+	for i := range 50 {
+		store := &yieldingProviderMetadataStore{}
+		h := newHarness(t, func(cfg *Config) { cfg.ProviderMetadata = store })
+		displayName := fmt.Sprintf("Display %d", i)
+		notes := fmt.Sprintf("Notes %d", i)
+		updates := []llmdomain.ProviderMetadataUpdate{
+			{DisplayName: &displayName},
+			{Notes: &notes},
+		}
+		start := make(chan struct{})
+		errs := make(chan error, len(updates))
+		var wg sync.WaitGroup
+		for _, update := range updates {
+			wg.Add(1)
+			go func(u llmdomain.ProviderMetadataUpdate) {
+				defer wg.Done()
+				<-start
+				_, err := h.engine.UpdateProviderMetadata(t.Context(), "hf", u)
+				errs <- err
+			}(update)
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("iteration %d: UpdateProviderMetadata error = %v", i, err)
+			}
+		}
+		meta, found, err := store.GetProviderMetadata(t.Context(), "hf")
+		if err != nil || !found {
+			t.Fatalf("iteration %d: GetProviderMetadata found=%v err=%v", i, found, err)
+		}
+		if meta.DisplayName != displayName || meta.Notes != notes {
+			t.Fatalf("iteration %d: metadata = %+v, want display %q and notes %q", i, meta, displayName, notes)
+		}
+	}
 }
 
 func TestUpdateProviderMetadataPersistsAndUpdatesSummary(t *testing.T) {

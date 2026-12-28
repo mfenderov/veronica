@@ -207,6 +207,70 @@ func TestOpenBacksUpBeforePendingMigration(t *testing.T) {
 	}
 }
 
+func TestMigrationBackupDoesNotOverwriteExistingBackup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "llm.db")
+	ks, err := secret.NewKeyStore(secret.KeyStoreConfig{})
+	if err != nil {
+		t.Fatalf("NewKeyStore: %v", err)
+	}
+	st, err := Open(ctx, Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = 2"); err != nil {
+		t.Fatalf("delete v2 schema row: %v", err)
+	}
+	_ = st.Close()
+
+	backupPath := path + ".pre-v2.bak"
+	const sentinel = "existing pre-v2 backup sentinel"
+	if err := os.WriteFile(backupPath, []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("write existing backup: %v", err)
+	}
+
+	reopened, err := Open(ctx, Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("reopen with pending v2: %v", err)
+	}
+	var applied int
+	if err := reopened.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = 2").Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("v2 migration applied count = %d, %v; want 1", applied, err)
+	}
+	got, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("read existing backup: %v", err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("existing backup overwritten: got %q, want %q", got, sentinel)
+	}
+	assertNoBackupTemps(t, filepath.Dir(path))
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened: %v", err)
+	}
+
+	if err := os.Remove(backupPath); err != nil {
+		t.Fatalf("remove backup: %v", err)
+	}
+	st2, err := Open(ctx, Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := st2.db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = 2"); err != nil {
+		t.Fatalf("delete v2 schema row: %v", err)
+	}
+	_ = st2.Close()
+
+	created, err := Open(ctx, Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("reopen to create missing backup: %v", err)
+	}
+	defer func() { _ = created.Close() }()
+	assertBackupSnapshot(t, backupPath, 1)
+	assertNoBackupTemps(t, filepath.Dir(path))
+}
+
 func TestMigrationBackupIsWALConsistent(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

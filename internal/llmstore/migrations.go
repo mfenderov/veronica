@@ -3,7 +3,9 @@ package llmstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -201,6 +203,9 @@ func rollback(ctx context.Context, conn *sql.Conn) {
 }
 
 func writeBackup(ctx context.Context, db *sql.DB, dst string) error {
+	if backupFileExists(dst) {
+		return nil
+	}
 	tmpPath, err := newBackupTempPath(dst)
 	if err != nil {
 		return err
@@ -212,7 +217,19 @@ func writeBackup(ctx context.Context, db *sql.DB, dst string) error {
 	if err := finalizeBackupFile(tmpPath); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
+	return installBackup(tmpPath, dst)
+}
+
+func backupFileExists(dst string) bool {
+	info, err := os.Stat(dst)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func installBackup(tmpPath, dst string) error {
+	if err := os.Link(tmpPath, dst); err != nil {
+		if errors.Is(err, fs.ErrExist) && backupFileExists(dst) {
+			return nil
+		}
 		return fmt.Errorf("llmstore: install backup: %w", err)
 	}
 	return nil

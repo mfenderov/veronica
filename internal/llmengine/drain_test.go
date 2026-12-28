@@ -306,6 +306,51 @@ func TestDrainAbortsActiveStreamAtGraceWithRestartFrame(t *testing.T) {
 	assertLogUsage(t, entry, usageStats{inputTokens: 10, cachedInputTokens: 4, cacheWriteTokens: 2, inputSeen: true})
 }
 
+func TestDrainHonorsCallerDeadline(t *testing.T) {
+	t.Parallel()
+
+	prefix := sseMessageStart + sseContentDelta
+	blocked := make(chan struct{})
+	bodyCh := make(chan *drainCancelBody, 1)
+	a := newAttemptProvider("a")
+	a.respond = func(ctx context.Context, _ llmdomain.AttemptRequest) (*llmdomain.UpstreamResponse, error) {
+		body := &drainCancelBody{prefix: []byte(prefix), done: ctx.Done(), blocked: blocked}
+		bodyCh <- body
+		return streamUpstream(body), nil
+	}
+	h := newAttemptsHarness(t, []llmdomain.Provider{a}, func(cfg *Config) {
+		cfg.DrainGrace = 5 * time.Second
+	})
+
+	run := startStreamRequest(h.handler, `{"model":"a/m"}`)
+	body := <-bodyCh
+	<-blocked
+	drainCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := h.engine.Drain(drainCtx); err != nil {
+		t.Fatalf("Drain() error = %v", err)
+	}
+	elapsed := time.Since(start)
+	waitClosed(t, run.done, "stream handler")
+
+	if elapsed > time.Second {
+		t.Errorf("Drain() took %v with 20ms caller deadline and 5s grace, want fast abort", elapsed)
+	}
+	if !body.observed.Load() {
+		t.Error("upstream body did not observe cancellation")
+	}
+	if run.recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", run.recorder.Code, run.recorder.Body.String())
+	}
+	wantBody := prefix + sseRestartFrame
+	if got := run.recorder.Body.String(); got != wantBody {
+		t.Errorf("body = %q, want %q", got, wantBody)
+	}
+	entry := h.logs.onlyEntry(t)
+	assertAttemptLog(t, entry, 0, "a", "m", "", http.StatusOK, llmdomain.FailureStreamTruncated)
+}
+
 func TestDrainMultipleStreamsWaitsAndAbortsRemaining(t *testing.T) {
 	t.Parallel()
 

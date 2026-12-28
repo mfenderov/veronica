@@ -139,7 +139,28 @@ func buildServeRuntime(ctx context.Context, opts globalOptions, version, configP
 	})
 }
 
-func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
+func resolveServeAuth(cfg *llmconfig.Config, opts ServeOptions) (bool, string, error) {
+	if opts.ListenerAddr != "" {
+		return resolveUnifiedServeAuth(opts)
+	}
+	return resolveStandaloneServeAuth(cfg)
+}
+
+func resolveUnifiedServeAuth(opts ServeOptions) (bool, string, error) {
+	loopback, err := httpkit.IsLoopbackAddr(opts.ListenerAddr)
+	if err != nil {
+		return false, "", fmt.Errorf("invalid unified listener address %q: %w", opts.ListenerAddr, err)
+	}
+	if opts.GatewayToken != "" {
+		return loopback, opts.GatewayToken, nil
+	}
+	if loopback {
+		return true, "", nil
+	}
+	return false, "", fmt.Errorf("non-loopback unified listener %q requires gateway token", opts.ListenerAddr)
+}
+
+func resolveStandaloneServeAuth(cfg *llmconfig.Config) (bool, string, error) {
 	loopback, err := httpkit.IsLoopbackAddr(cfg.Server.Addr)
 	if err != nil {
 		loopback = false
@@ -196,11 +217,12 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 		Handler:     wrapServeHandler(mountControl(engine.Handler(), controlHandler), settings.loopback),
 		Read:        engine,
 		Control:     engine,
-		Addr:        cfg.Server.Addr,
+		Addr:        settings.addr,
 		CommitToken: commitToken,
 		Drain:       engine.Drain,
 		Shutdown:    shutdown,
 		Close:       newRuntimeClose(ctx, store, settings.lock, shutdown, stopPrune),
+		drainGrace:  settings.drainGrace,
 	}, nil
 }
 
