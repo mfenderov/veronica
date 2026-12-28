@@ -36,9 +36,20 @@ type supervisorProcess struct {
 
 func startSupervisor(t *testing.T, binPath, cfgPath string) *supervisorProcess {
 	t.Helper()
-	cmd := exec.Command(binPath, "serve", "--config", cfgPath)
+	return startSupervisorWithOptions(t, binPath, cfgPath, nil, nil, nil)
+}
+
+func startSupervisorWithOptions(t *testing.T, binPath, cfgPath string, extraArgs, extraEnv []string, stderr io.Writer) *supervisorProcess {
+	t.Helper()
+	args := append([]string{"serve", "--config", cfgPath}, extraArgs...)
+	cmd := exec.Command(binPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stderr = os.Stderr
+	if stderr != nil {
+		cmd.Stderr = stderr
+	} else {
+		cmd.Stderr = os.Stderr
+	}
+	cmd.Env = append(os.Environ(), extraEnv...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("create supervisor stdout pipe: %v", err)
@@ -113,6 +124,12 @@ func (p *supervisorProcess) waitForLine(want string, timeout time.Duration) stri
 			return ""
 		}
 	}
+}
+
+func (p *supervisorProcess) workerReadyCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.workerPIDs)
 }
 
 func (p *supervisorProcess) waitExit(timeout time.Duration) error {
@@ -254,11 +271,21 @@ func postInitialize(ctx context.Context, client *http.Client, url string) error 
 
 func buildVersionedBinary(t *testing.T, version, outPath string) {
 	t.Helper()
+	buildVersionedBinaryWithTags(t, version, outPath, "")
+}
+
+func buildVersionedBinaryWithTags(t *testing.T, version, outPath, tags string) {
+	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("get working directory: %v", err)
 	}
-	cmd := exec.Command("go", "build", "-ldflags", "-X main.Version="+version, "-o", outPath, "../cmd/veronica")
+	args := []string{"build"}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	args = append(args, "-ldflags", "-X main.Version="+version, "-o", outPath, "../cmd/veronica")
+	cmd := exec.Command("go", args...)
 	cmd.Dir = wd
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to build veronica %s binary: %v, out: %s", version, err, out)
@@ -386,4 +413,5 @@ func TestZeroDowntimeUpgradeE2E(t *testing.T) {
 	}
 	assertPidfileRemoved(t, pidPath)
 	assertProcessGone(t, newWorkerPID)
+	assertLLMStateAbsent(t, filepath.Dir(cfgPath))
 }
