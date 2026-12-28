@@ -57,6 +57,11 @@ func NewUpstreamServer(reg *registry.Registry) *UpstreamServer {
 	return u
 }
 
+// MCPServer returns the underlying MCP server for additional tool registration.
+func (u *UpstreamServer) MCPServer() *server.MCPServer {
+	return u.mcpServer
+}
+
 // Handler returns an http.Handler that multiplexes legacy SSE and modern streamable HTTP requests.
 func (u *UpstreamServer) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -66,6 +66,10 @@ func TestArchitecture(t *testing.T) {
 		goarch.Layer("llmdomain", "internal/llmdomain").
 			MayOnlyImport(),
 
+		// veronica_llm_* MCP meta-tools over LLM read and control services
+		goarch.Layer("llmmeta", "internal/llmmeta").
+			MayOnlyImport("internal/llmdomain"),
+
 		// Strict llm.yaml loader and zone/alias validation
 		goarch.Layer("llmconfig", "internal/llmconfig").
 			MayOnlyImport("internal/llmdomain"),
