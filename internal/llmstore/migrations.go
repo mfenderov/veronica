@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,7 +98,8 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs(ts);
 `
 
 func allMigrations() []migration {
-	return []migration{{Version: 1, SQL: migrationV1}}
+	migrations := []migration{{Version: 1, SQL: migrationV1}}
+	return append(migrations, v2Migrations()...)
 }
 
 func migrate(ctx context.Context, db *sql.DB, path string, existedNonEmpty bool, now func() time.Time) error {
@@ -127,7 +127,7 @@ func applyPending(ctx context.Context, db *sql.DB, path string, existedNonEmpty 
 			continue
 		}
 		if existedNonEmpty {
-			if err := writeBackup(path, backupPath(path, m.Version)); err != nil {
+			if err := writeBackup(ctx, db, backupPath(path, m.Version)); err != nil {
 				return err
 			}
 		}
@@ -151,7 +151,7 @@ func applyMigration(ctx context.Context, db *sql.DB, m migration, now func() tim
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("llmstore: migration %d begin: %w", m.Version, err)
 	}
-	if err := runMigration(ctx, conn, m, now); err != nil {
+	if err := applyInTransaction(ctx, conn, m, now); err != nil {
 		rollback(ctx, conn)
 		return err
 	}
@@ -160,6 +160,27 @@ func applyMigration(ctx context.Context, db *sql.DB, m migration, now func() tim
 		return fmt.Errorf("llmstore: migration %d commit: %w", m.Version, err)
 	}
 	return nil
+}
+
+func applyInTransaction(ctx context.Context, conn *sql.Conn, m migration, now func() time.Time) error {
+	applied, err := migrationApplied(ctx, conn, m.Version)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	return runMigration(ctx, conn, m, now)
+}
+
+func migrationApplied(ctx context.Context, conn *sql.Conn, version int) (bool, error) {
+	var count int
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version,
+	).Scan(&count); err != nil {
+		return false, fmt.Errorf("llmstore: check migration %d: %w", version, err)
+	}
+	return count > 0, nil
 }
 
 func runMigration(ctx context.Context, conn *sql.Conn, m migration, now func() time.Time) error {
@@ -179,22 +200,17 @@ func rollback(ctx context.Context, conn *sql.Conn) {
 	_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 }
 
-func writeBackup(src, dst string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".llm-backup-*")
+func writeBackup(ctx context.Context, db *sql.DB, dst string) error {
+	tmpPath, err := newBackupTempPath(dst)
 	if err != nil {
-		return fmt.Errorf("llmstore: create backup temp: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if err := copyFile(src, tmp); err != nil {
-		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("llmstore: close backup temp: %w", err)
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := vacuumInto(ctx, db, tmpPath); err != nil {
+		return err
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		return fmt.Errorf("llmstore: chmod backup temp: %w", err)
+	if err := finalizeBackupFile(tmpPath); err != nil {
+		return err
 	}
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return fmt.Errorf("llmstore: install backup: %w", err)
@@ -202,17 +218,43 @@ func writeBackup(src, dst string) error {
 	return nil
 }
 
-func copyFile(src string, dst *os.File) error {
-	in, err := os.Open(src)
+func newBackupTempPath(dst string) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".llm-backup-*")
 	if err != nil {
-		return fmt.Errorf("llmstore: open database for backup: %w", err)
+		return "", fmt.Errorf("llmstore: create backup temp: %w", err)
 	}
-	defer func() { _ = in.Close() }()
-	if _, err := io.Copy(dst, in); err != nil {
-		return fmt.Errorf("llmstore: copy database backup: %w", err)
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("llmstore: close backup temp: %w", err)
 	}
-	if err := dst.Sync(); err != nil {
-		return fmt.Errorf("llmstore: sync database backup: %w", err)
+	if err := os.Remove(tmpPath); err != nil {
+		return "", fmt.Errorf("llmstore: remove backup placeholder: %w", err)
+	}
+	return tmpPath, nil
+}
+
+func vacuumInto(ctx context.Context, db *sql.DB, tmpPath string) error {
+	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", tmpPath); err != nil {
+		return fmt.Errorf("llmstore: vacuum backup: %w", err)
+	}
+	return nil
+}
+
+func finalizeBackupFile(tmpPath string) error {
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return fmt.Errorf("llmstore: chmod backup temp: %w", err)
+	}
+	f, err := os.OpenFile(tmpPath, os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("llmstore: open backup temp: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("llmstore: sync backup temp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("llmstore: close backup temp: %w", err)
 	}
 	return nil
 }

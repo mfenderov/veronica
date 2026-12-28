@@ -164,6 +164,14 @@ func TestApplyMigrationRollsBackOnFailure(t *testing.T) {
 	}
 }
 
+func TestAllMigrationsOrderedWithV2(t *testing.T) {
+	t.Parallel()
+	migrations := allMigrations()
+	if len(migrations) != 2 || migrations[0].Version != 1 || migrations[1].Version != 2 {
+		t.Fatalf("allMigrations versions = %+v, want [1 2]", migrations)
+	}
+}
+
 func TestOpenBacksUpBeforePendingMigration(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "llm.db")
@@ -175,10 +183,9 @@ func TestOpenBacksUpBeforePendingMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an existing non-empty DB with a pending migration by removing the
-	// recorded schema_migrations row; Open must back up the non-empty file before
-	// applying migration 1 again.
-	if _, err := st.db.ExecContext(t.Context(), "DELETE FROM schema_migrations WHERE version = 1"); err != nil {
+	// Removing every recorded version forces migrations 1 and 2 to run again;
+	// Open must snapshot the existing database before each pending migration.
+	if _, err := st.db.ExecContext(t.Context(), "DELETE FROM schema_migrations"); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.Close()
@@ -188,7 +195,53 @@ func TestOpenBacksUpBeforePendingMigration(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer st2.Close()
-	info, err := os.Stat(path + ".pre-v1.bak")
+	backups := []struct {
+		path  string
+		count int
+	}{
+		{path: path + ".pre-v1.bak", count: 0},
+		{path: path + ".pre-v2.bak", count: 1},
+	}
+	for _, backup := range backups {
+		assertBackupSnapshot(t, backup.path, backup.count)
+	}
+}
+
+func TestMigrationBackupIsWALConsistent(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "llm.db")
+	ks, err := secret.NewKeyStore(secret.KeyStoreConfig{})
+	if err != nil {
+		t.Fatalf("NewKeyStore: %v", err)
+	}
+	storeA, err := Open(ctx, Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("Open A: %v", err)
+	}
+	defer func() { _ = storeA.Close() }()
+	if err := storeA.PutSecret(ctx, "hf", "api_key", []byte("wal-secret")); err != nil {
+		t.Fatalf("PutSecret: %v", err)
+	}
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	if err := storeA.InsertRequestLog(ctx, llmdomain.RequestLog{RequestID: "req-wal", Timestamp: now}); err != nil {
+		t.Fatalf("InsertRequestLog: %v", err)
+	}
+	if _, err := storeA.db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = 2"); err != nil {
+		t.Fatalf("delete v2 schema row: %v", err)
+	}
+	if size := fileSizeOrZero(t, path+"-wal"); size == 0 {
+		t.Fatal("WAL size before migration = 0, want > 0")
+	}
+
+	storeB, err := Open(ctx, Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("Open B: %v", err)
+	}
+	defer func() { _ = storeB.Close() }()
+
+	backup := path + ".pre-v2.bak"
+	info, err := os.Stat(backup)
 	if err != nil {
 		t.Fatalf("backup missing: %v", err)
 	}
@@ -196,7 +249,56 @@ func TestOpenBacksUpBeforePendingMigration(t *testing.T) {
 		t.Errorf("backup mode = %o, want 600", info.Mode().Perm())
 	}
 	if info.Size() == 0 {
-		t.Error("backup file is empty")
+		t.Fatal("backup file is empty")
+	}
+
+	backupDB := openBackupReadOnly(t, backup)
+	var secretRows, logRows, maxVersion int
+	if err := backupDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM secrets WHERE provider = 'hf' AND key_name = 'api_key'").Scan(&secretRows); err != nil {
+		t.Fatalf("query backup secrets: %v", err)
+	}
+	if secretRows != 1 {
+		t.Errorf("backup secret rows = %d, want 1", secretRows)
+	}
+	if err := backupDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM request_logs WHERE request_id = 'req-wal'").Scan(&logRows); err != nil {
+		t.Fatalf("query backup request_logs: %v", err)
+	}
+	if logRows != 1 {
+		t.Errorf("backup request_log rows = %d, want 1", logRows)
+	}
+	if err := backupDB.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&maxVersion); err != nil {
+		t.Fatalf("query backup schema version: %v", err)
+	}
+	if maxVersion != 1 {
+		t.Errorf("backup MAX(version) = %d, want 1", maxVersion)
+	}
+}
+
+func TestApplyMigrationSkipsAlreadyAppliedVersion(t *testing.T) {
+	t.Parallel()
+	st, _ := newTestStore(t)
+	ctx := t.Context()
+	now := func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }
+	alreadyApplied := migration{Version: 2, SQL: "CREATE TABLE should_not_exist (id INTEGER);"}
+	if err := applyMigration(ctx, st.db, alreadyApplied, now); err != nil {
+		t.Fatalf("applyMigration on recorded version = %v, want nil", err)
+	}
+	var tableCount, versionCount int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'should_not_exist'").Scan(&tableCount); err != nil || tableCount != 0 {
+		t.Errorf("skipped migration table count = %d, %v; want 0", tableCount, err)
+	}
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = 2").Scan(&versionCount); err != nil || versionCount != 1 {
+		t.Errorf("version 2 row count = %d, %v; want 1", versionCount, err)
+	}
+	if _, err := st.db.ExecContext(ctx, "INSERT INTO schema_migrations (version, applied_at) VALUES (50, ?)", formatTime(now())); err != nil {
+		t.Fatal(err)
+	}
+	preRecorded := migration{Version: 50, SQL: "INSERT INTO missing_table VALUES (1);"}
+	if err := applyMigration(ctx, st.db, preRecorded, now); err != nil {
+		t.Fatalf("applyMigration on pre-recorded version = %v, want nil", err)
+	}
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = 50").Scan(&versionCount); err != nil || versionCount != 1 {
+		t.Errorf("version 50 row count = %d, %v; want 1", versionCount, err)
 	}
 }
 
@@ -258,8 +360,10 @@ func TestOpenCreatesStateDir0700AndNoFreshBackup(t *testing.T) {
 	if info.Mode().Perm() != 0o700 {
 		t.Errorf("state dir mode = %o, want 700", info.Mode().Perm())
 	}
-	if _, err := os.Stat(path + ".pre-v1.bak"); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("fresh DB backup stat error = %v, want not-exist", err)
+	for _, backup := range []string{path + ".pre-v1.bak", path + ".pre-v2.bak"} {
+		if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("fresh DB backup %s stat error = %v, want not-exist", backup, err)
+		}
 	}
 }
 
@@ -439,15 +543,83 @@ func TestCloseClearsDEK(t *testing.T) {
 
 func TestWriteBackupErrors(t *testing.T) {
 	t.Parallel()
-	if err := writeBackup(filepath.Join(t.TempDir(), "missing.db"), filepath.Join(t.TempDir(), "out.bak")); err == nil {
-		t.Error("writeBackup with missing source = nil error, want error")
+	ctx := t.Context()
+	st, path := newTestStore(t)
+	dir := filepath.Dir(path)
+	missingDir := filepath.Join(t.TempDir(), "missing-dir")
+	if err := writeBackup(ctx, st.db, filepath.Join(missingDir, "out.bak")); err == nil {
+		t.Error("writeBackup with missing destination dir = nil error, want error")
 	}
-	src := filepath.Join(t.TempDir(), "llm.db")
-	if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing destination dir stat error = %v, want not-exist", err)
+	}
+	targetDir := filepath.Join(dir, "out.bak")
+	if err := os.Mkdir(targetDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeBackup(src, filepath.Join(t.TempDir(), "missing-dir", "out.bak")); err == nil {
-		t.Error("writeBackup with missing destination dir = nil error, want error")
+	if err := writeBackup(ctx, st.db, targetDir); err == nil {
+		t.Error("writeBackup with directory target = nil error, want error")
+	}
+	assertNoBackupTemps(t, dir)
+	closedDB, err := sql.Open("sqlite", dsn(filepath.Join(t.TempDir(), "closed.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closedDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closedDir := t.TempDir()
+	if err := writeBackup(ctx, closedDB, filepath.Join(closedDir, "out.bak")); err == nil {
+		t.Error("writeBackup with closed db = nil error, want error")
+	}
+	assertNoBackupTemps(t, closedDir)
+}
+
+func openBackupReadOnly(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open backup %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func assertBackupSnapshot(t *testing.T, path string, wantVersions int) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("backup %s mode = %o, want 600", path, info.Mode().Perm())
+	}
+	if info.Size() == 0 {
+		t.Fatalf("backup %s is empty", path)
+	}
+	db := openBackupReadOnly(t, path)
+	var integrity string
+	if err := db.QueryRowContext(t.Context(), "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		t.Errorf("backup %s integrity = %q, %v; want ok", path, integrity, err)
+	}
+	var count int
+	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+		t.Errorf("backup %s schema_migrations count: %v", path, err)
+	} else if count != wantVersions {
+		t.Errorf("backup %s schema_migrations count = %d, want %d", path, count, wantVersions)
+	}
+}
+
+func assertNoBackupTemps(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".llm-backup-") {
+			t.Errorf("leftover backup temp %s in %s", entry.Name(), dir)
+		}
 	}
 }
 

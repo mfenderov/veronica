@@ -36,12 +36,13 @@ const (
 var ErrStoreClosed = errors.New("llmstore: store closed")
 
 var (
-	_ llmdomain.SecretStore       = (*Store)(nil)
-	_ llmdomain.CooldownStore     = (*Store)(nil)
-	_ llmdomain.ZoneTokenStore    = (*Store)(nil)
-	_ llmdomain.RuntimeStateStore = (*Store)(nil)
-	_ llmdomain.ModelCacheStore   = (*Store)(nil)
-	_ llmdomain.RequestLogStore   = (*Store)(nil)
+	_ llmdomain.SecretStore           = (*Store)(nil)
+	_ llmdomain.CooldownStore         = (*Store)(nil)
+	_ llmdomain.ZoneTokenStore        = (*Store)(nil)
+	_ llmdomain.RuntimeStateStore     = (*Store)(nil)
+	_ llmdomain.ModelCacheStore       = (*Store)(nil)
+	_ llmdomain.RequestLogStore       = (*Store)(nil)
+	_ llmdomain.ProviderMetadataStore = (*Store)(nil)
 )
 
 // Options configures Open.
