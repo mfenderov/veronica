@@ -43,14 +43,6 @@ const (
 	pruneInterval         = time.Hour
 )
 
-type serveRuntime struct {
-	Handler     http.Handler
-	Close       func() error
-	CommitToken func() error
-	Shutdown    func()
-	Addr        string
-}
-
 func newServeCmd(opts *globalOptions, version string) *cobra.Command {
 	var configPath string
 	cmd := &cobra.Command{
@@ -83,7 +75,7 @@ func runServe(ctx context.Context, opts globalOptions, version, configPath strin
 			return fmt.Errorf("install control token: %w", err)
 		}
 	}
-	return serveListener(ctx, ln, rt.Handler, rt.Shutdown)
+	return serveListenerWithDrain(ctx, ln, rt.Handler, rt.Shutdown, rt.Drain)
 }
 
 func closeServeRuntime(rt *serveRuntime) {
@@ -93,6 +85,10 @@ func closeServeRuntime(rt *serveRuntime) {
 }
 
 func serveListener(ctx context.Context, ln net.Listener, handler http.Handler, onShutdown func()) error {
+	return serveListenerWithDrain(ctx, ln, handler, onShutdown, nil)
+}
+
+func serveListenerWithDrain(ctx context.Context, ln net.Listener, handler http.Handler, onShutdown func(), drain func(context.Context) error) error {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -107,7 +103,11 @@ func serveListener(ctx context.Context, ln net.Listener, handler http.Handler, o
 	case err := <-errCh:
 		return normalizeServeError(err)
 	case <-ctx.Done():
-		return shutdownServer(ctx, srv, errCh)
+		var drainErr error
+		if drain != nil {
+			drainErr = drain(context.WithoutCancel(ctx))
+		}
+		return errors.Join(drainErr, shutdownServer(ctx, srv, errCh))
 	}
 }
 
@@ -130,31 +130,13 @@ func shutdownServer(ctx context.Context, srv *http.Server, errCh <-chan error) e
 }
 
 func buildServeRuntime(ctx context.Context, opts globalOptions, version, configPath string) (*serveRuntime, error) {
-	paths, err := resolvePaths(opts)
-	if err != nil {
-		return nil, err
-	}
-	if configPath == "" {
-		configPath = paths.LLMConfig
-	}
-	cfg, err := llmconfig.Load(configPath)
-	if err != nil {
-		return nil, err
-	}
-	loopback, gatewayToken, err := resolveServeAuth(cfg)
-	if err != nil {
-		return nil, err
-	}
-	store, err := openStore(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	rt, err := newServeRuntime(ctx, cfg, store, version, loopback, gatewayToken, paths, configPath)
-	if err != nil {
-		_ = store.Close()
-		return nil, err
-	}
-	return rt, nil
+	return BuildServeRuntime(ctx, ServeOptions{
+		ConfigDir:  opts.configDir,
+		ConfigPath: configPath,
+		Keystore:   opts.keystore,
+		KeyFile:    opts.keyFile,
+		Version:    version,
+	})
 }
 
 func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
@@ -172,13 +154,13 @@ func resolveServeAuth(cfg *llmconfig.Config) (bool, string, error) {
 	return true, "", nil
 }
 
-func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, version string, loopback bool, gatewayToken string, paths Paths, configPath string) (*serveRuntime, error) {
+func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore.Store, settings runtimeSettings) (*ServeRuntime, error) {
 	pruneRequestLogs(ctx, store)
-	controlToken, commitToken, err := prepareControlToken(paths, loopback, gatewayToken)
+	controlToken, commitToken, err := prepareControlToken(settings.paths, settings.loopback, settings.gatewayToken)
 	if err != nil {
 		return nil, err
 	}
-	providers, err := buildProviders(cfg, store, version)
+	providers, err := buildProviders(cfg, store, settings.version)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +168,7 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 	if err != nil {
 		return nil, err
 	}
-	engine, err := newEngine(cfg, providers, aliases, store, version, loopback, gatewayToken, configPath)
+	engine, err := newEngine(cfg, providers, aliases, store, settings)
 	if err != nil {
 		return nil, fmt.Errorf("build engine: %w", err)
 	}
@@ -210,16 +192,15 @@ func newServeRuntime(ctx context.Context, cfg *llmconfig.Config, store *llmstore
 	shutdown := func() {
 		shutdownOnce.Do(cancelControl)
 	}
-	return &serveRuntime{
-		Handler: wrapServeHandler(mountControl(engine.Handler(), controlHandler), loopback),
-		Close: func() error {
-			shutdown()
-			stopPrune()
-			return store.Close()
-		},
-		CommitToken: commitToken,
-		Shutdown:    shutdown,
+	return &ServeRuntime{
+		Handler:     wrapServeHandler(mountControl(engine.Handler(), controlHandler), settings.loopback),
+		Read:        engine,
+		Control:     engine,
 		Addr:        cfg.Server.Addr,
+		CommitToken: commitToken,
+		Drain:       engine.Drain,
+		Shutdown:    shutdown,
+		Close:       newRuntimeClose(ctx, store, settings.lock, shutdown, stopPrune),
 	}, nil
 }
 
@@ -279,10 +260,10 @@ func wrapServeHandler(handler http.Handler, loopback bool) http.Handler {
 	return handler
 }
 
-func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, version string, loopback bool, gatewayToken, configPath string) (*llmengine.Engine, error) {
+func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases map[llmdomain.Zone]map[string]llmengine.Alias, store *llmstore.Store, settings runtimeSettings) (*llmengine.Engine, error) {
 	return llmengine.New(llmengine.Config{
-		Version:             version,
-		ConfigPath:          configPath,
+		Version:             settings.version,
+		ConfigPath:          settings.configPath,
 		DefaultZone:         llmdomain.Zone(cfg.DefaultZone),
 		Zones:               cfg.ZoneList(),
 		Providers:           providers,
@@ -297,11 +278,12 @@ func newEngine(cfg *llmconfig.Config, providers []llmdomain.Provider, aliases ma
 		TTFTTimeout:         60 * time.Second,
 		MaxTransientRetries: 1,
 		IdleTimeout:         120 * time.Second,
+		DrainGrace:          settings.drainGrace,
 		PreambleMaxEvents:   64,
 		PreambleMaxBytes:    256 << 10,
 		ZoneTokens:          store,
-		GatewayToken:        gatewayToken,
-		Loopback:            loopback,
+		GatewayToken:        settings.gatewayToken,
+		Loopback:            settings.loopback,
 	})
 }
 

@@ -17,21 +17,46 @@ type globalOptions struct {
 
 // NewRootCmd builds the veronica-llm root command with a fresh command tree.
 func NewRootCmd(version string) *cobra.Command {
+	root, opts := newLLMCommandTree("veronica-llm", "Veronica LLM gateway")
+	addLLMCommands(root, opts, version)
+	root.AddCommand(newVersionCmd(version))
+	return root
+}
+
+// NewLLMCommand builds the veronica llm command group with a fresh command tree.
+func NewLLMCommand(version string) *cobra.Command {
+	cmd, opts := newLLMCommandTree("llm", "Manage the Veronica LLM gateway")
+	addLLMCommands(cmd, opts, version)
+	return cmd
+}
+
+func newLLMCommandTree(use, short string) (*cobra.Command, *globalOptions) {
 	opts := &globalOptions{}
-	root := &cobra.Command{
-		Use:           "veronica-llm",
-		Short:         "Veronica LLM gateway",
+	cmd := &cobra.Command{
+		Use:           use,
+		Short:         short,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		CompletionOptions: cobra.CompletionOptions{
 			DisableDefaultCmd: true,
 		},
 	}
-	root.PersistentFlags().StringVar(&opts.configDir, "config-dir", "", "configuration directory (default ~/.config/veronica)")
-	root.PersistentFlags().StringVar(&opts.keystore, "keystore", "", "keystore backend (auto, keychain, security-cli, secret-service, key-file)")
-	root.PersistentFlags().StringVar(&opts.keyFile, "key-file", "", "path to read-only 32-byte key file")
-	root.AddCommand(newVersionCmd(version), newSecretCmd(opts), newServeCmd(opts, version), newTokenCmd(opts), newCooldownCmd(opts), newDoctorCmd(opts, version), newLoginCmd(opts), newTUICmd(opts))
-	return root
+	cmd.PersistentFlags().StringVar(&opts.configDir, "config-dir", "", "configuration directory (default ~/.config/veronica)")
+	cmd.PersistentFlags().StringVar(&opts.keystore, "keystore", "", "keystore backend (auto, keychain, security-cli, secret-service, key-file)")
+	cmd.PersistentFlags().StringVar(&opts.keyFile, "key-file", "", "path to read-only 32-byte key file")
+	return cmd, opts
+}
+
+func addLLMCommands(cmd *cobra.Command, opts *globalOptions, version string) {
+	cmd.AddCommand(
+		newSecretCmd(opts),
+		newServeCmd(opts, version),
+		newTokenCmd(opts),
+		newCooldownCmd(opts),
+		newDoctorCmd(opts, version),
+		newLoginCmd(opts),
+		newTUICmd(opts),
+	)
 }
 
 func newVersionCmd(version string) *cobra.Command {

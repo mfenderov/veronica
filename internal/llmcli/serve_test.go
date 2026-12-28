@@ -1583,3 +1583,149 @@ func TestServeRuntimeNonLoopbackControlUsesGatewayToken(t *testing.T) {
 	health := doRequest(t, http.MethodGet, ts.URL+"/healthz", "", authHeaders)
 	assertHTTPStatus(t, health, http.StatusOK)
 }
+
+func TestServeDrainsActiveLLMStreamOnShutdown(t *testing.T) {
+	t.Setenv(osutil.GatewayTokenEnv, "")
+	t.Setenv(drainGraceEnv, "")
+	const (
+		prefixSSE = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n" +
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"
+		restartFrame = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"server restarting\"}}\n\n"
+	)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, prefixSSE)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		unblock()
+		upstream.Close()
+	})
+
+	dir := t.TempDir()
+	opts := runtimeTestOpts(t, dir)
+	writeLLMConfig(t, dir, minimalLLMConfig("127.0.0.1:0", upstream.URL))
+	seedProviderSecret(t, opts, "hf", "api_key", testProviderSecret)
+
+	rt, err := BuildServeRuntime(t.Context(), ServeOptions{
+		ConfigDir:  dir,
+		Keystore:   "key-file",
+		KeyFile:    opts.keyFile,
+		Version:    "test",
+		DrainGrace: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("BuildServeRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	serveCtx, cancelServe := context.WithCancel(t.Context())
+	t.Cleanup(cancelServe)
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- serveListenerWithDrain(serveCtx, ln, rt.Handler, rt.Shutdown, rt.Drain)
+	}()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		"http://"+ln.Addr().String()+"/z/work/v1/messages",
+		strings.NewReader(`{"model":"hf/Smart","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("stream status = %d, want 200 (body=%s)", resp.StatusCode, body)
+	}
+
+	lineCh := make(chan string, 32)
+	readErrCh := make(chan error, 1)
+	go func() {
+		defer close(lineCh)
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if line != "" {
+				lineCh <- line
+			}
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					readErrCh <- readErr
+				}
+				return
+			}
+		}
+	}()
+
+	var body strings.Builder
+	canceled := false
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+reading:
+	for {
+		select {
+		case line, ok := <-lineCh:
+			if !ok {
+				break reading
+			}
+			body.WriteString(line)
+			if !canceled && strings.Contains(body.String(), `"text_delta"`) {
+				cancelServe()
+				canceled = true
+			}
+		case <-deadline.C:
+			t.Fatal("timed out waiting for drained SSE stream to finish")
+		}
+	}
+	if !canceled {
+		t.Fatal("stream never committed a content delta before close")
+	}
+	select {
+	case readErr := <-readErrCh:
+		t.Fatalf("read SSE body: %v", readErr)
+	default:
+	}
+	if !strings.Contains(body.String(), restartFrame) {
+		t.Errorf("drained body missing restart frame: %q", body.String())
+	}
+	if strings.Count(body.String(), restartFrame) != 1 {
+		t.Errorf("restart frame count = %d, want 1 (body=%q)", strings.Count(body.String(), restartFrame), body.String())
+	}
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("serveListenerWithDrain: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not return after cancellation")
+	}
+	entries, err := rt.Read.RecentRequests(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("RecentRequests: %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("request log not flushed after drain")
+	}
+	if entries[0].FailureClass != llmdomain.FailureStreamTruncated {
+		t.Errorf("log failure_class = %q, want %q", entries[0].FailureClass, llmdomain.FailureStreamTruncated)
+	}
+}
