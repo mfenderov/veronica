@@ -2,6 +2,7 @@ package opencodego
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -152,7 +153,8 @@ func systemRaw(body []byte) string {
 func namespaceSession(zone llmdomain.Zone, session string) string {
 	namespaced := escapeSessionPart(string(zone)) + ":" + escapeSessionPart(session)
 	if len(namespaced) > maxSessionBytes {
-		return namespaced[:maxSessionBytes]
+		sum := sha256.Sum256([]byte(namespaced))
+		return hex.EncodeToString(sum[:])
 	}
 	return namespaced
 }

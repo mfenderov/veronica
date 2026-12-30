@@ -205,6 +205,11 @@ func runSecretResetDB(cmd *cobra.Command, opts globalOptions) error {
 }
 
 func resetDatabase(ctx context.Context, dbPath string, ks secret.KeyStore) error {
+	lock, err := acquireExclusiveWorkerLock(dbPath + workerLockSuffix)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Release() }()
 	freshPath, err := prepareFreshDatabase(ctx, dbPath, ks)
 	if err != nil {
 		return err

@@ -158,6 +158,69 @@ func TestPublicDialerDialsValidatedIPLiteral(t *testing.T) {
 	}
 }
 
+func TestPublicDialerFallsBackToNextPublicIP(t *testing.T) {
+	t.Parallel()
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	var dialed []string
+	d := &PublicDialer{
+		Lookup: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("93.184.216.34")},
+				{IP: net.ParseIP("93.184.216.35")},
+			}, nil
+		},
+		Dial: func(_ context.Context, _, address string) (net.Conn, error) {
+			dialed = append(dialed, address)
+			if len(dialed) == 1 {
+				return nil, errors.New("first address unavailable")
+			}
+			return clientConn, nil
+		},
+	}
+	conn, err := d.DialContext(t.Context(), "tcp", "api.example.com:443")
+	if err != nil {
+		t.Fatalf("DialContext err = %v, want fallback success", err)
+	}
+	if conn != clientConn {
+		t.Fatalf("DialContext conn = %v, want pipe client conn", conn)
+	}
+	if len(dialed) != 2 || dialed[0] != "93.184.216.34:443" || dialed[1] != "93.184.216.35:443" {
+		t.Fatalf("dialed addresses = %v, want both validated addresses in order", dialed)
+	}
+}
+
+func TestPublicDialerReturnsLastErrorWhenAllAddressesFail(t *testing.T) {
+	t.Parallel()
+	firstErr := errors.New("first failed")
+	lastErr := errors.New("last failed")
+	var dialed int
+	d := &PublicDialer{
+		Lookup: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("93.184.216.34")},
+				{IP: net.ParseIP("93.184.216.35")},
+			}, nil
+		},
+		Dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+			dialed++
+			if dialed == 1 {
+				return nil, firstErr
+			}
+			return nil, lastErr
+		},
+	}
+	if _, err := d.DialContext(t.Context(), "tcp", "api.example.com:443"); !errors.Is(err, lastErr) {
+		t.Fatalf("DialContext err = %v, want last error %v", err, lastErr)
+	}
+	if dialed != 2 {
+		t.Fatalf("dial calls = %d, want 2", dialed)
+	}
+}
+
 func TestPublicDialerRejectsIPLiteralHost(t *testing.T) {
 	t.Parallel()
 	for _, addr := range []string{"127.0.0.1:443", "10.0.0.1:443", "[::1]:443", "[fe80::1]:443"} {
@@ -289,8 +352,8 @@ func TestPublicDialerEmptyLookupResult(t *testing.T) {
 func TestNewPublicTransportSettings(t *testing.T) {
 	t.Parallel()
 	transport := NewPublicTransport()
-	if transport.Proxy == nil {
-		t.Error("Proxy = nil, want ProxyFromEnvironment")
+	if transport.Proxy != nil {
+		t.Error("Proxy != nil, want nil (environment proxies bypass destination validation)")
 	}
 	if !transport.ForceAttemptHTTP2 {
 		t.Error("ForceAttemptHTTP2 = false, want true")

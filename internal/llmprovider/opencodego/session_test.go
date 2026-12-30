@@ -73,12 +73,16 @@ func TestSessionPrecedenceAndEscaping(t *testing.T) {
 
 		header.Set("x-opencode-session", strings.Repeat("a", 200))
 		long := resolveSession(header, nil, "work", "oc")
-		if len(long) != maxSessionBytes {
-			t.Fatalf("resolveSession() length = %d, want %d", len(long), maxSessionBytes)
+		if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(long) {
+			t.Fatalf("resolveSession() long session = %q, want 64-char hex hash", long)
 		}
-		wantLong := "work:" + strings.Repeat("a", maxSessionBytes-len("work:"))
-		if long != wantLong {
-			t.Fatalf("resolveSession() = %q, want %q", long, wantLong)
+		header.Set("x-opencode-session", strings.Repeat("a", 200)+"b")
+		if longB := resolveSession(header, nil, "work", "oc"); longB == long {
+			t.Fatal("resolveSession() hashed distinct long sessions to the same value")
+		}
+		header.Set("x-opencode-session", strings.Repeat("a", 200))
+		if otherZone := resolveSession(header, nil, "personal", "oc"); otherZone == long {
+			t.Fatal("resolveSession() long session lost zone isolation")
 		}
 
 		header.Set("x-opencode-session", "ab\x00cd\x1fef\x7fgh\r\nij")

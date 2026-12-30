@@ -3,6 +3,7 @@ package githubcopilot
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -243,6 +244,45 @@ func TestTokenCacheSingleFlightNegativeBackoffAndCancel(t *testing.T) {
 		}
 		if got := calls.Load(); got != 2 {
 			t.Fatalf("mint calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("invalidateFailuresPrefix clears matching failures only", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newFakeClock(base)
+		cache := newTokenCache[string](clock.Now, tokenCacheMargin, time.Hour)
+		var calls atomic.Int32
+		expires := clock.Now().Add(time.Hour)
+		success := func(_ context.Context) (string, time.Time, error) {
+			return "v" + strconv.Itoa(int(calls.Add(1))), expires, nil
+		}
+		failure := func(_ context.Context) (string, time.Time, error) {
+			calls.Add(1)
+			return "", time.Time{}, errors.New("upstream failure")
+		}
+		if _, err := cache.get(t.Context(), "models:a:fail", failure); err == nil {
+			t.Fatal("get(models:a:fail) error = nil, want cached failure")
+		}
+		if _, err := cache.get(t.Context(), "models:a:ok", success); err != nil {
+			t.Fatalf("get(models:a:ok): %v", err)
+		}
+		if _, err := cache.get(t.Context(), "models:b:fail", failure); err == nil {
+			t.Fatal("get(models:b:fail) error = nil, want cached failure")
+		}
+		cache.invalidateFailuresPrefix("models:a:")
+		if _, err := cache.get(t.Context(), "models:b:fail", failure); err == nil {
+			t.Fatal("unmatched failure evicted, want still cached")
+		}
+		if _, err := cache.get(t.Context(), "models:a:ok", success); err != nil {
+			t.Fatalf("cached success after invalidateFailuresPrefix: %v", err)
+		}
+		value, err := cache.get(t.Context(), "models:a:fail", success)
+		if err != nil || value != "v4" {
+			t.Fatalf("cleared failure after invalidateFailuresPrefix = (%q, %v), want v4", value, err)
+		}
+		if got := calls.Load(); got != 4 {
+			t.Fatalf("mint calls = %d, want 4", got)
 		}
 	})
 

@@ -502,9 +502,10 @@ aliases:
 		t.Fatalf("cooldowns = %+v, want 1 row", cooldowns)
 	}
 	cd := cooldowns[0]
-	if cd.Zone != "work" || cd.Provider != "primary" || cd.TokenDigest != "" || cd.ModelID != "" ||
+	wantDigest := llmdomain.DigestToken([]byte(testProviderSecret))
+	if cd.Zone != "work" || cd.Provider != "primary" || cd.TokenDigest != wantDigest || cd.ModelID != "" ||
 		cd.Kind != llmdomain.CooldownKindRateLimit || cd.Reason != string(llmdomain.FailureRateLimit) {
-		t.Fatalf("cooldown row = %+v, want work/primary/provider-wide/rate_limit", cd)
+		t.Fatalf("cooldown row = %+v, want work/primary/%s/provider-wide/rate_limit", cd, wantDigest)
 	}
 	if !cd.Until.After(time.Now()) {
 		t.Fatalf("cooldown Until = %v, want in the future", cd.Until)
@@ -1087,8 +1088,8 @@ func assertPublicTransportSettings(t *testing.T, client *http.Client) {
 	if tr.DialContext == nil {
 		t.Fatal("DialContext = nil, want SSRF-safe public dialer")
 	}
-	if tr.Proxy == nil {
-		t.Fatal("Proxy = nil, want ProxyFromEnvironment")
+	if tr.Proxy != nil {
+		t.Fatal("Proxy != nil, want nil (environment proxies bypass destination validation)")
 	}
 	if !tr.DisableCompression {
 		t.Fatal("DisableCompression = false, want true")

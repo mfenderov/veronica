@@ -76,6 +76,38 @@ type capturedRequest struct {
 	body   string
 }
 
+func TestCredentialDigestStableAndScopedToSecret(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeSecretStore{secret: []byte("hf-token")}
+	p := newTestProvider(t, "https://example.com", &http.Client{}, store)
+
+	got, err := p.CredentialDigest(t.Context())
+	if err != nil {
+		t.Fatalf("CredentialDigest() error = %v", err)
+	}
+	if want := llmdomain.DigestToken([]byte("hf-token")); got != want {
+		t.Fatalf("CredentialDigest() = %q, want %q", got, want)
+	}
+	if len(store.lastReturned) > 0 {
+		assertSecretCleared(t, store.lastReturned)
+	}
+
+	store.secret = []byte("rotated-token")
+	rotated, err := p.CredentialDigest(t.Context())
+	if err != nil {
+		t.Fatalf("CredentialDigest() after rotation error = %v", err)
+	}
+	if rotated == got {
+		t.Fatalf("CredentialDigest() after rotation = %q, want different digest", rotated)
+	}
+
+	store.err = llmdomain.ErrSecretNotFound
+	if _, err := p.CredentialDigest(t.Context()); !errors.Is(err, llmdomain.ErrSecretNotFound) {
+		t.Fatalf("CredentialDigest() missing secret error = %v, want ErrSecretNotFound", err)
+	}
+}
+
 func TestMessagesBearerAndHeaderPreservation(t *testing.T) {
 	t.Parallel()
 

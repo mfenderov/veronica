@@ -90,6 +90,6 @@ func (r *unifiedRuntime) Close() error {
 
 func newUnifiedRootCmd(version string) *cobra.Command {
 	root := mcpapp.NewRootCmdWithHooks(version, unifiedHook{version: version})
-	root.AddCommand(llmcli.NewLLMCommand(version))
+	root.AddCommand(llmcli.NewUnifiedLLMCommand(version))
 	return root
 }

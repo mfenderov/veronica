@@ -438,6 +438,29 @@ func TestSecretResetDBFreshFailureLeavesOriginalUntouched(t *testing.T) {
 	})
 }
 
+func TestSecretResetDBRefusesWhileWorkerRunning(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	paths, err := PathsForDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := setupResetDBFixture(t, dir)
+	workerLock, err := acquireWorkerLock(paths.DB + workerLockSuffix)
+	if err != nil {
+		t.Fatalf("acquireWorkerLock: %v", err)
+	}
+	t.Cleanup(func() { _ = workerLock.Release() })
+
+	ks := &stubKeyStore{getValue: []byte("short-kek")}
+	err = resetDatabase(t.Context(), paths.DB, ks)
+	if err == nil || !strings.Contains(err.Error(), "running LLM worker") {
+		t.Fatalf("resetDatabase while worker running = %v, want running-worker error", err)
+	}
+	assertSnapshotsEqual(t, before)
+	assertNoFreshFiles(t, paths.DB)
+}
+
 func TestSecretResetDBBacksUpWAL(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

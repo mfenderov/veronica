@@ -275,7 +275,9 @@ func (p *Provider) RefreshToken(ctx context.Context) error {
 	if failure != nil {
 		return failureError(failure)
 	}
-	p.tokens.invalidate(authCacheKey(kind, llmdomain.DigestToken(raw)))
+	digest := llmdomain.DigestToken(raw)
+	p.tokens.invalidate(authCacheKey(kind, digest))
+	p.models.invalidateFailuresPrefix("models:" + digest + ":")
 	clear(raw)
 	return nil
 }
@@ -494,7 +496,7 @@ func (p *Provider) failureRetryAfter(class llmdomain.FailureClass, header http.H
 }
 
 func (p *Provider) loadModels(ctx context.Context, entry authEntry) ([]catalogModel, *llmdomain.UpstreamResponse, error) {
-	key := "models:" + entry.digest + ":" + entry.apiBase
+	key := "models:" + entry.digest + ":" + llmdomain.DigestToken([]byte(entry.bearer)) + ":" + entry.apiBase
 	models, err := p.models.get(ctx, key, func(mintCtx context.Context) ([]catalogModel, time.Time, error) {
 		fetched, failure := p.fetchModels(mintCtx, entry)
 		if failure != nil {

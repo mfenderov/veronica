@@ -19,6 +19,7 @@ type keychainPasswordStore interface {
 
 type darwinKeychainStore struct {
 	store       keychainPasswordStore
+	service     string
 	defaultName string
 }
 
@@ -41,7 +42,13 @@ func newDarwinKeychainStore(cfg KeyStoreConfig) (KeyStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("secret: open keychain for service %q: %w", cfg.Service, err)
 	}
-	return &darwinKeychainStore{store: store, defaultName: cfg.Name}, nil
+	return &darwinKeychainStore{store: store, service: cfg.Service, defaultName: cfg.Name}, nil
+}
+
+var _ EntryLocker = (*darwinKeychainStore)(nil)
+
+func (s *darwinKeychainStore) EntryLockPath() (string, error) {
+	return sharedEntryLockPath(s.service)
 }
 
 func (s *darwinKeychainStore) Get(_ context.Context, name string) ([]byte, error) {
