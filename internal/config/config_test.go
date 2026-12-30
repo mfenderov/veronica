@@ -204,3 +204,37 @@ func TestRequiresGatewayAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigLoadIgnoresUnknownKeys(t *testing.T) {
+	t.Parallel()
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	data := []byte("unknown_top_key: 123\nserver:\n  addr: 127.0.0.1:9999\n")
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with unknown key errored: %v", err)
+	}
+	if cfg.Server.Addr != "127.0.0.1:9999" {
+		t.Fatalf("addr = %q, want 127.0.0.1:9999", cfg.Server.Addr)
+	}
+}
+
+func TestConfigSaveIsAtomicAndPrivate(t *testing.T) {
+	t.Parallel()
+	cfgPath := filepath.Join(t.TempDir(), "nested", "config.yaml")
+	if err := config.DefaultConfig().Save(cfgPath); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", info.Mode().Perm())
+	}
+	if _, err := os.Stat(cfgPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("tmp file remained after Save: %v", err)
+	}
+}

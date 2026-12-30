@@ -1,32 +1,14 @@
 package auth
 
-import (
-	"errors"
-	"os"
-	"strings"
-)
+import "github.com/mfenderov/veronica/internal/osutil"
 
-const GatewayTokenEnv = "VERONICA_GATEWAY_TOKEN"
+// GatewayTokenEnv names the environment variable that holds the shared gateway token.
+const GatewayTokenEnv = osutil.GatewayTokenEnv
 
-var ErrGatewayTokenMissing = errors.New("gateway token is missing")
+// ErrGatewayTokenMissing reports that no gateway token was configured.
+var ErrGatewayTokenMissing = osutil.ErrGatewayTokenMissing
 
-// LoadGatewayToken loads the shared gateway token from the environment or a file.
+// LoadGatewayToken delegates to osutil.LoadGatewayToken.
 func LoadGatewayToken(path string) (string, error) {
-	if token := strings.TrimSpace(os.Getenv(GatewayTokenEnv)); token != "" {
-		return token, nil
-	}
-	if strings.TrimSpace(path) == "" {
-		return "", ErrGatewayTokenMissing
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", errors.New("failed to read gateway token file")
-	}
-
-	token := strings.TrimSpace(string(data))
-	if token == "" {
-		return "", ErrGatewayTokenMissing
-	}
-	return token, nil
+	return osutil.LoadGatewayToken(path)
 }

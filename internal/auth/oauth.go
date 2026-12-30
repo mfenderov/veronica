@@ -12,29 +12,21 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/mfenderov/veronica/internal/domain"
+	"github.com/mfenderov/veronica/internal/osutil"
 )
 
 var openBrowserFn = defaultOpenBrowser
 
 func browserCommand(goos, targetURL string) (string, []string) {
-	if goos == "darwin" {
-		return "open", []string{targetURL}
-	}
-	if goos == "windows" {
-		return "rundll32", []string{"url.dll,FileProtocolHandler", targetURL}
-	}
-	return "xdg-open", []string{targetURL}
+	return osutil.BrowserCommand(goos, targetURL)
 }
 
 func defaultOpenBrowser(targetURL string) error {
-	bin, args := browserCommand(runtime.GOOS, targetURL)
-	return exec.Command(bin, args...).Start()
+	return osutil.OpenBrowser(context.Background(), targetURL)
 }
 
 // SetOpenBrowserFnForTesting overrides the browser launch function for tests and returns a restore cleanup func.

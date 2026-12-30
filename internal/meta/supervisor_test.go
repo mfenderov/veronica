@@ -285,8 +285,8 @@ func TestSupervisorRunProbesModulesOnInterval(t *testing.T) {
 		select {
 		case <-deadline:
 			cancel()
-			<-done
-			t.Fatal("supervisor did not restart the unresponsive module")
+			err := <-done
+			t.Fatalf("supervisor did not restart the unresponsive module (Run returned %v)", err)
 		case <-time.After(2 * time.Millisecond):
 		}
 	}

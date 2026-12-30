@@ -581,3 +581,12 @@ func TestUpstreamServer_RemovesRecalledModuleTools(t *testing.T) {
 		t.Fatalf("expected custom veronica_status tool to survive recall, got: %v", after)
 	}
 }
+
+func TestTransportMCPServerAccessorReturnsRegisteredServer(t *testing.T) {
+	t.Parallel()
+
+	upstream := transport.NewUpstreamServer(registry.New())
+	if upstream.MCPServer() == nil {
+		t.Fatal("MCPServer() returned nil")
+	}
+}
