@@ -26,6 +26,10 @@ func newOSKeyStore(cfg KeyStoreConfig) (KeyStore, error) {
 	if cfg.Backend == BackendSecurityCLI {
 		return newKeyringStore(goKeyringClient{}, cfg, 0), nil
 	}
+	return newDarwinDefaultKeyStore(cfg)
+}
+
+func newDarwinDefaultKeyStore(cfg KeyStoreConfig) (KeyStore, error) {
 	if cfg.Backend == BackendSecretService {
 		return nil, fmt.Errorf("secret: %w: secret-service backend is unsupported on darwin; use keychain, security-cli, or --key-file", ErrKeyStoreUnavailable)
 	}
@@ -66,8 +70,19 @@ func (s *darwinKeychainStore) Set(_ context.Context, name string, value []byte) 
 
 func (s *darwinKeychainStore) Delete(_ context.Context, name string) error {
 	account := resolveName(s.defaultName, name)
-	if err := s.store.Delete(account); err != nil && !errors.Is(err, keychain.ErrItemNotFound) {
-		return fmt.Errorf("secret: keychain delete %q: %w", account, err)
+	return keychainDeleteError(account, s.store.Delete(account))
+}
+
+func keychainDeleteError(account string, err error) error {
+	if errors.Is(err, keychain.ErrItemNotFound) {
+		return nil
 	}
-	return nil
+	return keychainWrappedError(account, "delete", err)
+}
+
+func keychainWrappedError(account, op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("secret: keychain %s %q: %w", op, account, err)
 }
