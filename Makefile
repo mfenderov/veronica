@@ -1,13 +1,17 @@
 .PHONY: build test test-e2e test-coverage crap lint fmt fix tidy bench clean install
 
 BINARY=veronica
+BINARIES=veronica veronica-llm veronica-mcp
 VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS=-ldflags "-X main.Version=$(VERSION)"
 
 ## Build
 
 build:
-	go build $(LDFLAGS) -o bin/$(BINARY) ./cmd/veronica
+	mkdir -p bin
+	go build $(LDFLAGS) -o bin/veronica ./cmd/veronica
+	go build $(LDFLAGS) -o bin/veronica-llm ./cmd/veronica-llm
+	go build $(LDFLAGS) -o bin/veronica-mcp ./cmd/veronica-mcp
 
 ## Test
 
@@ -65,5 +69,7 @@ BINDIR ?= $(shell \
 
 install: build
 	mkdir -p $(BINDIR)
-	cp bin/$(BINARY) $(BINDIR)/$(BINARY).tmp
-	mv -f $(BINDIR)/$(BINARY).tmp $(BINDIR)/$(BINARY)
+	for b in $(BINARIES); do \
+		cp bin/$$b $(BINDIR)/$$b.tmp && \
+		mv -f $(BINDIR)/$$b.tmp $(BINDIR)/$$b || exit 1; \
+	done

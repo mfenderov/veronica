@@ -64,7 +64,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - run: go build -o veronica ./cmd/veronica
+      - run: go build -o bin/ ./cmd/veronica ./cmd/veronica-llm ./cmd/veronica-mcp
 
   release:
     needs: [lint, test, build]
