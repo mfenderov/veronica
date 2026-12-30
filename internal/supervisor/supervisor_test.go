@@ -1234,6 +1234,24 @@ func TestSupervisorLoopRestartDelay(t *testing.T) {
 	}
 }
 
+func TestWaitReadyPrefersReadyOverClosedShutdown(t *testing.T) {
+	t.Parallel()
+
+	for range 100 {
+		ready := make(chan struct{})
+		exited := make(chan struct{})
+		shutdown := make(chan struct{})
+		w := &WorkerProc{PID: 100, Ready: ready, Exited: exited}
+		errCh := make(chan error, 1)
+		go func() { errCh <- waitReady(w, time.Second, shutdown) }()
+		close(ready)
+		close(shutdown)
+		if err := <-errCh; err != nil {
+			t.Fatalf("waitReady with ready + shutdown closed = %v, want nil", err)
+		}
+	}
+}
+
 func TestSupervisorLoopIgnoresUnknownSignal(t *testing.T) {
 	t.Parallel()
 

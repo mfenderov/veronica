@@ -140,6 +140,9 @@ func waitReady(w *WorkerProc, timeout time.Duration, shutdown <-chan struct{}) e
 	case <-timer.C:
 		return readyTimeoutError(w, timeout)
 	case <-shutdown:
+		if isClosed(w.Ready) {
+			return nil
+		}
 		return errShutdownRequested
 	}
 }
