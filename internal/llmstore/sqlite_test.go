@@ -1,12 +1,14 @@
 package llmstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -363,6 +365,183 @@ func TestApplyMigrationSkipsAlreadyAppliedVersion(t *testing.T) {
 	}
 	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = 50").Scan(&versionCount); err != nil || versionCount != 1 {
 		t.Errorf("version 50 row count = %d, %v; want 1", versionCount, err)
+	}
+}
+
+type gatedKeyStore struct {
+	mu            sync.Mutex
+	data          map[string][]byte
+	missing       int
+	secondGet     chan struct{}
+	secondOne     sync.Once
+	setCalls      int
+	entryLockPath string
+}
+
+func (s *gatedKeyStore) EntryLockPath() (string, error) { return s.entryLockPath, nil }
+
+func newGatedKeyStore() *gatedKeyStore {
+	return &gatedKeyStore{data: make(map[string][]byte), secondGet: make(chan struct{})}
+}
+
+func (s *gatedKeyStore) Get(ctx context.Context, name string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if value, ok := s.data[name]; ok {
+		s.mu.Unlock()
+		return bytes.Clone(value), nil
+	}
+	s.missing++
+	waiter := s.missing <= 2
+	if s.missing >= 2 {
+		s.secondOne.Do(func() { close(s.secondGet) })
+	}
+	s.mu.Unlock()
+	if waiter {
+		select {
+		case <-s.secondGet:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil, secret.ErrKeyNotFound
+}
+
+func (s *gatedKeyStore) Set(_ context.Context, name string, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setCalls++
+	s.data[name] = bytes.Clone(value)
+	return nil
+}
+
+func (s *gatedKeyStore) Delete(_ context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, name)
+	return nil
+}
+
+func (s *gatedKeyStore) sets() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setCalls
+}
+
+func TestOpenConcurrentFirstInitSerializesKEK(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "llm.db")
+	ks := newGatedKeyStore()
+	stores := make([]*Store, 2)
+	errs := make([]error, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range stores {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			stores[i], errs[i] = Open(t.Context(), Options{Path: path, KeyStore: ks})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("Open[%d] error = %v, want nil", i, err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, st := range stores {
+			if st != nil {
+				_ = st.Close()
+			}
+		}
+	})
+	if got := ks.sets(); got != 1 {
+		t.Fatalf("KEK Set calls = %d, want 1", got)
+	}
+	if err := stores[0].PutSecret(t.Context(), "hf", "api_key", []byte("tok")); err != nil {
+		t.Fatalf("PutSecret: %v", err)
+	}
+	got, err := stores[1].GetSecret(t.Context(), "hf", "api_key")
+	if err != nil || string(got) != "tok" {
+		t.Fatalf("GetSecret via second store = %q, %v; want tok", got, err)
+	}
+	clear(got)
+	for _, st := range stores {
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+	reopened, err := Open(t.Context(), Options{Path: path, KeyStore: ks})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err = reopened.GetSecret(t.Context(), "hf", "api_key")
+	if err != nil || string(got) != "tok" {
+		t.Fatalf("GetSecret after reopen = %q, %v; want tok", got, err)
+	}
+	clear(got)
+	if got := ks.sets(); got != 1 {
+		t.Fatalf("KEK Set calls after reopen = %d, want 1", got)
+	}
+}
+
+func TestOpenConcurrentFirstInitSerializesSharedKeystoreEntry(t *testing.T) {
+	t.Parallel()
+	ks := newGatedKeyStore()
+	ks.entryLockPath = filepath.Join(t.TempDir(), "shared-keystore.lock")
+	paths := []string{
+		filepath.Join(t.TempDir(), "llm.db"),
+		filepath.Join(t.TempDir(), "llm.db"),
+	}
+	stores := make([]*Store, len(paths))
+	errs := make([]error, len(paths))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, path := range paths {
+		wg.Add(1)
+		go func(i int, path string) {
+			defer wg.Done()
+			<-start
+			stores[i], errs[i] = Open(t.Context(), Options{Path: path, KeyStore: ks})
+		}(i, path)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("Open[%d] error = %v, want nil", i, err)
+		}
+	}
+	if got := ks.sets(); got != 1 {
+		t.Fatalf("KEK Set calls = %d, want 1", got)
+	}
+	for i, st := range stores {
+		if err := st.PutSecret(t.Context(), "hf", "api_key", []byte("tok")); err != nil {
+			t.Fatalf("store[%d] PutSecret: %v", i, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("store[%d] Close: %v", i, err)
+		}
+		reopened, err := Open(t.Context(), Options{Path: paths[i], KeyStore: ks})
+		if err != nil {
+			t.Fatalf("store[%d] reopen: %v", i, err)
+		}
+		got, err := reopened.GetSecret(t.Context(), "hf", "api_key")
+		if err != nil || string(got) != "tok" {
+			t.Fatalf("store[%d] GetSecret after reopen = %q, %v; want tok", i, got, err)
+		}
+		clear(got)
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("store[%d] close reopened: %v", i, err)
+		}
+	}
+	if got := ks.sets(); got != 1 {
+		t.Fatalf("KEK Set calls after reopen = %d, want 1", got)
 	}
 }
 

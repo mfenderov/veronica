@@ -25,6 +25,33 @@ type workerLock struct {
 }
 
 func acquireWorkerLock(path string) (*workerLock, error) {
+	file, err := openWorkerLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("llmcli: acquire worker lock %s: %w", path, err)
+	}
+	return &workerLock{file: file}, nil
+}
+
+func acquireExclusiveWorkerLock(path string) (*workerLock, error) {
+	file, err := openWorkerLockFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("llmcli: database is in use by a running LLM worker (%s)", path)
+		}
+		return nil, fmt.Errorf("llmcli: acquire exclusive worker lock %s: %w", path, err)
+	}
+	return &workerLock{file: file}, nil
+}
+
+func openWorkerLockFile(path string) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), workerLockDirMode); err != nil {
 		return nil, fmt.Errorf("llmcli: create worker lock directory: %w", err)
 	}
@@ -36,11 +63,7 @@ func acquireWorkerLock(path string) (*workerLock, error) {
 		_ = file.Close()
 		return nil, fmt.Errorf("llmcli: chmod worker lock %s: %w", path, err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("llmcli: acquire worker lock %s: %w", path, err)
-	}
-	return &workerLock{file: file}, nil
+	return file, nil
 }
 
 // TryExclusive attempts a non-blocking upgrade to an exclusive flock.

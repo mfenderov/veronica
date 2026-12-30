@@ -83,6 +83,7 @@ var (
 	_ llmdomain.Provider           = (*Provider)(nil)
 	_ llmdomain.ModelsLister       = (*Provider)(nil)
 	_ llmdomain.CountTokensHandler = (*Provider)(nil)
+	_ llmdomain.CredentialDigester = (*Provider)(nil)
 )
 
 // New validates cfg and builds a Provider.
@@ -196,6 +197,17 @@ func (p *Provider) Messages(ctx context.Context, req llmdomain.AttemptRequest) (
 		return nil, err
 	}
 	return p.upstreamResponse(resp), nil
+}
+
+// CredentialDigest returns a stable non-reversible digest of the stored credential.
+func (p *Provider) CredentialDigest(ctx context.Context) (string, error) {
+	secret, err := p.secretStore.GetSecret(ctx, p.id, p.secretKey)
+	if err != nil {
+		return "", err
+	}
+	digest := llmdomain.DigestToken(secret)
+	clear(secret)
+	return digest, nil
 }
 
 func (p *Provider) authValue(ctx context.Context) (string, error) {

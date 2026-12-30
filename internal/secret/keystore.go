@@ -42,6 +42,7 @@ const (
 const (
 	defaultService = "com.mfenderov.veronica.llm"
 	defaultName    = "kek"
+	kekEntryName   = "kek"
 )
 
 // KeyStoreConfig configures NewKeyStore.

@@ -78,8 +78,8 @@ func TestPrepareControlToken(t *testing.T) {
 		if err != nil {
 			t.Fatalf("second prepareControlToken: %v", err)
 		}
-		if second == token {
-			t.Fatal("second prepareControlToken returned same token, want fresh token")
+		if second != token {
+			t.Fatalf("second prepareControlToken = %q, want persisted token %q", second, token)
 		}
 		if err := secondCommit(); err != nil {
 			t.Fatalf("commit second token: %v", err)
@@ -88,8 +88,8 @@ func TestPrepareControlToken(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read second control token: %v", err)
 		}
-		if strings.TrimSpace(string(secondData)) != second {
-			t.Fatalf("second control token file = %q, want %q", secondData, second)
+		if strings.TrimSpace(string(secondData)) != token {
+			t.Fatalf("second control token file = %q, want %q", secondData, token)
 		}
 	})
 

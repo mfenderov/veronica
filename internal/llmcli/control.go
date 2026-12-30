@@ -39,19 +39,25 @@ func prepareControlToken(paths Paths, loopback bool, gatewayToken string) (strin
 	if !loopback {
 		return "", nil, errors.New("control API requires gateway token on non-loopback bind")
 	}
+	if existing, err := readControlTokenFile(controlTokenPath(paths)); err == nil {
+		return existing, idempotentControlTokenCommit(paths, existing), nil
+	}
 	token, err := generateControlToken()
 	if err != nil {
 		return "", nil, err
 	}
+	return token, idempotentControlTokenCommit(paths, token), nil
+}
+
+func idempotentControlTokenCommit(paths Paths, token string) func() error {
 	var once sync.Once
 	var commitErr error
-	commit := func() error {
+	return func() error {
 		once.Do(func() {
 			commitErr = writeControlToken(paths, token)
 		})
 		return commitErr
 	}
-	return token, commit, nil
 }
 
 func generateControlToken() (string, error) {

@@ -466,6 +466,59 @@ func TestAuthExchangeNegativeCacheAndRefreshInvalidation(t *testing.T) {
 	})
 }
 
+func TestOAuthModels401CacheInvalidatedByRefresh(t *testing.T) {
+	t.Parallel()
+
+	var exchangeHits, modelsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/copilot_internal/v2/token":
+			exchangeHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"bearer-1","expires_at":` + strconv.FormatInt(testInstant.Add(time.Hour).Unix(), 10) + `}`))
+		case "/models":
+			n := modelsHits.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"expired"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet","supported_endpoints":["/v1/messages"]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	p, _ := newDefaultProvider(t, srv, exchangeSecretOAuth, func(c *Config) {
+		c.OAuthClientID = "client-123"
+	})
+
+	if models, err := p.ListModels(t.Context()); err == nil || models != nil {
+		t.Fatalf("first ListModels() = (%v, %v), want auth_expired error", models, err)
+	}
+	if _, err := p.ListModels(t.Context()); err == nil {
+		t.Fatal("cached ListModels() error = nil, want cached auth_expired error")
+	}
+	if got := modelsHits.Load(); got != 1 {
+		t.Fatalf("models hits before refresh = %d, want 1", got)
+	}
+	if err := p.RefreshToken(t.Context()); err != nil {
+		t.Fatalf("RefreshToken() error = %v", err)
+	}
+	models, err := p.ListModels(t.Context())
+	if err != nil {
+		t.Fatalf("ListModels() after refresh error = %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "claude-sonnet" {
+		t.Fatalf("ListModels() after refresh = %+v, want claude-sonnet", models)
+	}
+	if got := modelsHits.Load(); got != 2 {
+		t.Fatalf("models hits after refresh = %d, want 2", got)
+	}
+}
+
 func TestModelFetchFailureClassification(t *testing.T) {
 	t.Parallel()
 

@@ -84,7 +84,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	dek, err := resolveDEK(ctx, db, opts.KeyStore, opts.Now)
+	dek, err := resolveDEK(ctx, db, opts.Path, opts.KeyStore, opts.Now)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -230,14 +230,18 @@ func chmodIfExists(path string, mode os.FileMode) error {
 	return nil
 }
 
-func resolveDEK(ctx context.Context, db *sql.DB, ks secret.KeyStore, now func() time.Time) ([]byte, error) {
+func resolveDEK(ctx context.Context, db *sql.DB, dbPath string, ks secret.KeyStore, now func() time.Time) ([]byte, error) {
 	formatVersion, keyID, wrapped, found, err := readCryptoMeta(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	if !found {
-		return createCryptoMeta(ctx, db, ks, now)
+	if found {
+		return unwrapDEK(ctx, ks, formatVersion, keyID, wrapped)
 	}
+	return createCryptoMetaLocked(ctx, db, dbPath, ks, now)
+}
+
+func unwrapDEK(ctx context.Context, ks secret.KeyStore, formatVersion uint32, keyID string, wrapped []byte) ([]byte, error) {
 	kek, err := ks.Get(ctx, kekName)
 	if err != nil {
 		return nil, fmt.Errorf("llmstore: load kek: %w", err)
@@ -252,6 +256,22 @@ func resolveDEK(ctx context.Context, db *sql.DB, ks secret.KeyStore, now func() 
 		return nil, fmt.Errorf("llmstore: unwrap dek: %w", err)
 	}
 	return dek, nil
+}
+
+func createCryptoMetaLocked(ctx context.Context, db *sql.DB, dbPath string, ks secret.KeyStore, now func() time.Time) ([]byte, error) {
+	lock, err := acquireInitLock(ctx, dbPath, ks)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = lock.release() }()
+	formatVersion, keyID, wrapped, found, err := readCryptoMeta(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return unwrapDEK(ctx, ks, formatVersion, keyID, wrapped)
+	}
+	return createCryptoMeta(ctx, db, ks, now)
 }
 
 func readCryptoMeta(ctx context.Context, db *sql.DB) (uint32, string, []byte, bool, error) {

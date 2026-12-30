@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mfenderov/veronica/internal/config"
 	"github.com/mfenderov/veronica/internal/llmclient"
 	"github.com/mfenderov/veronica/internal/llmconfig"
 	"github.com/mfenderov/veronica/internal/llmtui"
+	"github.com/mfenderov/veronica/internal/osutil"
 	"github.com/spf13/cobra"
 )
 
@@ -30,15 +33,7 @@ func runTUI(ctx context.Context, opts globalOptions) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := llmconfig.Load(paths.LLMConfig)
-	if err != nil {
-		return err
-	}
-	baseURL, err := tuiBaseURL(cfg.Server.Addr)
-	if err != nil {
-		return err
-	}
-	token, err := loadControlToken(opts, cfg)
+	baseURL, token, err := resolveTUIEndpoint(opts, paths)
 	if err != nil {
 		return err
 	}
@@ -50,6 +45,56 @@ func runTUI(ctx context.Context, opts globalOptions) error {
 	defer cancel()
 	model := llmtui.NewModel(llmtui.Deps{Ctx: runCtx, Read: client, Control: client, Events: client})
 	return runTUIProgram(runCtx, model)
+}
+
+func resolveTUIEndpoint(opts globalOptions, paths Paths) (string, string, error) {
+	if opts.unified {
+		return resolveUnifiedTUIEndpoint(paths)
+	}
+	cfg, err := llmconfig.Load(paths.LLMConfig)
+	if err != nil {
+		return "", "", err
+	}
+	baseURL, err := tuiBaseURL(cfg.Server.Addr)
+	if err != nil {
+		return "", "", err
+	}
+	token, err := loadControlToken(opts, cfg)
+	if err != nil {
+		return "", "", err
+	}
+	return baseURL, token, nil
+}
+
+func resolveUnifiedTUIEndpoint(paths Paths) (string, string, error) {
+	cfg, err := config.Load(filepath.Join(paths.ConfigDir, "config.yaml"))
+	if err != nil {
+		return "", "", err
+	}
+	baseURL, err := tuiBaseURL(cfg.Server.Addr)
+	if err != nil {
+		return "", "", err
+	}
+	token, err := loadUnifiedControlToken(paths, cfg.Server)
+	if err != nil {
+		return "", "", err
+	}
+	return baseURL, token, nil
+}
+
+func loadUnifiedControlToken(paths Paths, server config.ServerConfig) (string, error) {
+	requiresAuth, err := config.RequiresGatewayAuth(server.Addr)
+	if err != nil {
+		return "", err
+	}
+	token, loadErr := osutil.LoadGatewayToken(server.AuthTokenFile)
+	if loadErr == nil {
+		return token, nil
+	}
+	if requiresAuth {
+		return "", fmt.Errorf("gateway token required for unified listener %s: %w", server.Addr, loadErr)
+	}
+	return readControlTokenFile(controlTokenPath(paths))
 }
 
 func tuiBaseURL(addr string) (string, error) {

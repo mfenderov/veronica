@@ -103,7 +103,18 @@ func (d *PublicDialer) dialResolved(ctx context.Context, network, host, port str
 			return nil, errNonPublicResolution
 		}
 	}
-	return d.dial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	var lastErr error
+	for _, resolved := range ips {
+		conn, err := d.dial(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
 }
 
 func (d *PublicDialer) lookup(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -128,9 +139,11 @@ func defaultDialer() *net.Dialer {
 }
 
 // NewPublicTransport returns an HTTP transport that dials only public IPs.
+// Proxy is intentionally nil: environment proxies resolve the destination
+// themselves and would bypass PublicDialer's destination IP validation.
 func NewPublicTransport() *http.Transport {
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		ForceAttemptHTTP2:     true,
 		DisableCompression:    true,
 		ResponseHeaderTimeout: 90 * time.Second,

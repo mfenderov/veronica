@@ -13,6 +13,7 @@ type globalOptions struct {
 	configDir string
 	keystore  string
 	keyFile   string
+	unified   bool
 }
 
 // NewRootCmd builds the veronica-llm root command with a fresh command tree.
@@ -25,7 +26,18 @@ func NewRootCmd(version string) *cobra.Command {
 
 // NewLLMCommand builds the veronica llm command group with a fresh command tree.
 func NewLLMCommand(version string) *cobra.Command {
+	return newLLMCommand(version, false)
+}
+
+// NewUnifiedLLMCommand builds the veronica llm command group for the unified
+// binary, where the listener and gateway authentication come from config.yaml.
+func NewUnifiedLLMCommand(version string) *cobra.Command {
+	return newLLMCommand(version, true)
+}
+
+func newLLMCommand(version string, unified bool) *cobra.Command {
 	cmd, opts := newLLMCommandTree("llm", "Manage the Veronica LLM gateway")
+	opts.unified = unified
 	addLLMCommands(cmd, opts, version)
 	return cmd
 }

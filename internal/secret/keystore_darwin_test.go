@@ -105,6 +105,31 @@ func TestDarwinKeychainStoreRoundTripAndErrors(t *testing.T) {
 	}
 }
 
+func TestDarwinKeychainStoreEntryLockPath(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("HOME", cache)
+	t.Setenv("XDG_CACHE_HOME", cache)
+
+	first := &darwinKeychainStore{store: stubKeychainPasswordStore{}, service: "svc-a", defaultName: "kek"}
+	path, err := first.EntryLockPath()
+	if err != nil {
+		t.Fatalf("darwinKeychainStore.EntryLockPath: %v", err)
+	}
+	same := &darwinKeychainStore{store: stubKeychainPasswordStore{}, service: "svc-a", defaultName: "other"}
+	samePath, err := same.EntryLockPath()
+	if err != nil || samePath != path {
+		t.Fatalf("same service kek entry lock = (%q, %v), want %q", samePath, err, path)
+	}
+	other := &darwinKeychainStore{store: stubKeychainPasswordStore{}, service: "svc-b", defaultName: "kek"}
+	otherPath, err := other.EntryLockPath()
+	if err != nil {
+		t.Fatalf("darwinKeychainStore other EntryLockPath: %v", err)
+	}
+	if otherPath == path {
+		t.Fatalf("distinct keychain services share lock path %q", path)
+	}
+}
+
 func TestDarwinNewOSKeyStoreBackends(t *testing.T) {
 	t.Parallel()
 	if _, err := newOSKeyStore(KeyStoreConfig{Backend: BackendSecretService, Service: "svc", Name: "kek"}); !errors.Is(err, ErrKeyStoreUnavailable) {

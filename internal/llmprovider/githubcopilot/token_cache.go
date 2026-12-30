@@ -2,6 +2,7 @@ package githubcopilot
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -109,4 +110,14 @@ func (c *tokenCache[T]) invalidate(key string) {
 	c.mu.Lock()
 	delete(c.entries, key)
 	c.mu.Unlock()
+}
+
+func (c *tokenCache[T]) invalidateFailuresPrefix(prefix string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		if entry.err != nil && strings.HasPrefix(key, prefix) {
+			delete(c.entries, key)
+		}
+	}
 }
