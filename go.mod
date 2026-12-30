@@ -15,7 +15,7 @@ require (
 	golang.org/x/tools v0.54.0
 	gopkg.in/yaml.v3 v3.0.1
 	lds.li/keychain v0.3.0
-	modernc.org/libc v1.83.4
+	modernc.org/libc v1.83.6
 	modernc.org/sqlite v1.64.0
 )
 
