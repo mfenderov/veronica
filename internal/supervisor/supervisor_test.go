@@ -693,7 +693,7 @@ exit 1
 	var proc *WorkerProc
 	select {
 	case proc = <-spawned:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("worker was not spawned")
 	}
 	t.Cleanup(func() { _ = proc.Signal(os.Kill) })

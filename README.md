@@ -194,6 +194,44 @@ veronica doctor
 veronica version
 ```
 
+## LLM Gateway (`veronica-llm` & unified `veronica`)
+
+`veronica` also embeds an Anthropic-compatible LLM gateway (`veronica-llm`). It is off unless `llm.yaml` exists beside `config.yaml` (or the `--config` path directory); without `llm.yaml`, `veronica serve` is MCP-only and never opens SQLite, the keystore, or `control.token`.
+
+```bash
+# Unified binary: MCP + LLM on one listener when llm.yaml is present
+veronica serve --config ~/.config/veronica/config.yaml
+
+# Standalone LLM binary (commands also available as `veronica llm ...`)
+veronica-llm serve --config ~/.config/veronica/llm.yaml
+veronica-llm secret set hf api_key            # read secret from stdin/TTY prompt
+veronica-llm secret list
+veronica-llm token create work --label laptop # prints zone virtual token once
+veronica-llm token list
+veronica-llm token revoke <id>
+veronica-llm cooldown list
+veronica-llm cooldown clear work/hf [--token-digest <digest>]
+veronica-llm login copilot --provider copilot
+veronica-llm doctor
+veronica-llm tui
+```
+
+LLM routes in unified mode:
+
+- `POST /v1/messages` and `POST /z/<zone>/v1/messages` (Anthropic Messages pass-through; streaming SSE supported)
+- `POST /v1/messages/count_tokens`, `GET /v1/models` and `/z/<zone>/...` equivalents
+- `GET /healthz`, `GET /readyz` (`llm`, `keystore`, `db`, `log_write_failures`, per-zone provider counts)
+- `/control/v1/{status,providers,models,zones,requests,doctor,events}` and control POSTs (toggles, cooldown clear, provider metadata, Copilot login)
+- All other paths (`/sse`, `/message`, `/mcp`, `/`) stay on the MCP gateway.
+
+If LLM startup fails (corrupt `llm.yaml`, locked keystore, corrupt `llm.db`, or missing gateway token on a non-loopback bind), MCP keeps serving: `/healthz` stays 200, `/readyz` returns 503 with `"llm":"degraded"`, LLM routes return 503, stderr logs the cause, and `veronica_llm_*` MCP tools are not registered.
+
+Unified mode takes loopback/auth ownership from `config.yaml` (`server.addr`, `server.auth_token_file`, or `VERONICA_GATEWAY_TOKEN`); `llm.yaml` `server.addr`/`gateway_token_file` apply only to standalone `veronica-llm serve`. Inference accepts zone virtual tokens (`Authorization: Bearer` or `x-api-key`) or the gateway token on non-loopback; loopback is open unless a gateway token is set. The control API always requires the gateway token or the auto-generated loopback `control.token` (0600).
+
+State lives in the config directory: `llm.db` (encrypted SQLite with WAL), `control.token`, and `llm.db.worker.lock`. Migration v2 adds `provider_metadata`; pending migrations write a WAL-consistent `VACUUM INTO` snapshot to `<db>.pre-v<N>.bak` (0600) before applying. During `SIGUSR2`/shutdown, committed LLM SSE streams either finish or receive a clean `overloaded_error: server restarting` SSE frame within `VERONICA_LLM_DRAIN_GRACE` (default and max 30 s) before the store closes; only the final worker runs `wal_checkpoint(TRUNCATE)`.
+
+Unified mode also exposes MCP meta-tools: `veronica_llm_status`, `veronica_llm_list_providers`, `veronica_llm_list_models`, `veronica_llm_list_zones`, `veronica_llm_recent_requests`, `veronica_llm_doctor`, `veronica_llm_toggle_provider`, `veronica_llm_toggle_model`, `veronica_llm_clear_cooldown`, and `veronica_llm_update_provider_metadata` (non-secret `display_name`/`notes` only).
+
 ### Protocols: Streamable (preferred) vs SSE (legacy) vs stdio
 
 - **Streamable HTTP (preferred):** modern MCP transport served by the daemon at `/mcp` (also answers `POST /sse` and `POST /`). Point new clients here.
@@ -241,12 +279,16 @@ replacement worker from the installed binary, waits until it is ready on the
 shared listening socket, then sends `SIGTERM` to the old worker. At drain start
 the old worker closes legacy `/sse` sessions (clients reconnect to the new
 worker), closes only its duplicate of the shared listening socket, and lets
-connections it already accepted finish before HTTP shutdown. In-flight HTTP and
-Streamable HTTP requests drain for up to 10 seconds before remaining connections
-close and the worker exits. Connections pending in the shared accept queue stay
-open and are accepted by the new worker, so handoff does not reset or drop
-pending connections (no RST/EOF). If the replacement worker fails to start, it
-is killed and the old worker keeps serving.
+connections it already accepted finish before HTTP shutdown. When the unified
+LLM runtime is present, active LLM SSE streams drain first for up to 30 seconds
+(`VERONICA_LLM_DRAIN_GRACE`, capped at 30 s) and receive a clean
+`overloaded_error: server restarting` frame if they outlast the grace; the MCP
+connection barrier then waits up to 10 seconds, and the store closes with a
+2-second checkpoint budget within the 45-second supervisor drain timeout (75 s
+ready timeout). Connections pending in the shared accept queue stay open and are
+accepted by the new worker, so handoff does not reset or drop pending
+connections (no RST/EOF). If the replacement worker fails to start, it is killed
+and the old worker keeps serving.
 
 The first install of this version needs one normal service restart to replace
 the old single-process daemon with a supervisor; until then `veronica upgrade`
@@ -613,7 +655,7 @@ After CI passes on `main`, the release job tags the tested commit without
 pushing a version commit to `main`. Cocogitto selects the next version from
 conventional commits. If there is no conventional bump, or if the highest
 stable tag is not in the tested commit's history, CI increments the patch
-version. GoReleaser publishes the binaries and release notes on GitHub and
+version. GoReleaser publishes the binaries (`veronica`, `veronica-llm`, `veronica-mcp`) and release notes on GitHub and
 updates the Homebrew cask. CI does not update `CHANGELOG.md`.
 
 If a release fails after CI pushes its tag, rerun the `release` workflow for
@@ -644,6 +686,6 @@ make fix
 # Verify module dependencies
 make tidy
 
-# Compile binary and install to ~/bin/veronica
+# Compile binaries and install them to ~/bin
 make install
 ```

@@ -47,6 +47,30 @@ veronica install-service --dry-run               # print unit without writing
 veronica install-service --uninstall            # stop/disable/remove
 ```
 
+LLM gateway commands (unified `veronica llm ...` mirrors standalone `veronica-llm`):
+
+```bash
+veronica-llm serve                               # standalone LLM gateway on llm.yaml server.addr (default 127.0.0.1:9092)
+veronica-llm secret set|list|delete|reset-db     # encrypted SQLite secrets
+veronica-llm token create|list|revoke            # zone virtual tokens (SHA-256 hash stored)
+veronica-llm cooldown list|clear <scope>         # cooldown inspection/clearing
+veronica-llm doctor                              # offline LLM health/config/store/keystore report
+veronica-llm login copilot [--provider <id>]     # GitHub Copilot device-flow login
+veronica-llm tui                                 # Bubble Tea LLM dashboard over /control/v1/*
+veronica llm <same commands>                     # unified binary command group
+```
+
+Binaries: `cmd/veronica` (unified: MCP + optional LLM on one listener), `cmd/veronica-mcp` (MCP-only), `cmd/veronica-llm` (LLM-only). `veronica-mcp`/`veronica-llm` must not import the other subsystem.
+
+## LLM gateway (veronica-llm / unified veronica)
+
+- **Unified routing:** when `llm.yaml` exists beside the active `config.yaml` (or `--config` path directory), `veronica serve` mounts the LLM runtime on the same listener: `/v1/*`, `/z/*`, `/control/v1/*`, `/healthz`, `/readyz` go to the LLM handler; `/sse`, `/message`, `/mcp`, `/` stay MCP. Missing `llm.yaml` = MCP-only with zero SQLite/KeyStore/`control.token` touch.
+- **Degraded isolation:** if LLM startup fails (corrupt `llm.yaml`, locked keystore, corrupt `llm.db`, missing gateway token on non-loopback), MCP keeps serving; `/healthz` stays 200, `/readyz` returns 503 with `llm:"degraded"`, `/v1/*`/`/z/*`/`/control/v1/*` return 503, stderr logs `[veronica] LLM startup failed: <cause>`, and no `veronica_llm_*` tools register.
+- **Auth ownership:** unified mode uses `config.yaml` `server.addr` for loopback determination and gateway token from `VERONICA_GATEWAY_TOKEN`/`server.auth_token_file`; `llm.yaml server.addr`/`gateway_token_file` are ignored in unified mode. Standalone `veronica-llm serve` uses `llm.yaml` server settings. Inference zone tokens (`Authorization: Bearer` or `x-api-key`) take precedence over gateway token; control API requires gateway/control token.
+- **State:** `<config dir>/llm.db` (WAL, 0600), `control.token` (loopback auto-generated, 0600, when no gateway token), `llm.db.worker.lock` (shared flock; exclusive upgrade on final close gates `wal_checkpoint(TRUNCATE)`). Migration v2 adds `provider_metadata`; pending migrations snapshot with `VACUUM INTO` to `<db>.pre-v<N>.bak` (0600, no-clobber).
+- **Control & meta-tools:** `/control/v1/{status,providers,models,zones,requests,doctor,events}` plus provider/model toggles, cooldown clear, provider metadata (`POST /control/v1/providers/{id}/metadata`), and Copilot login start/poll. `internal/llmclient` implements the typed client; `internal/llmtui` renders 7 views; `internal/llmmeta` registers `veronica_llm_*` tools in unified mode only over `ReadService`/`ControlService` (never secrets/AuthFlow); metadata updates accept only `display_name`/`notes`.
+- **Drain/upgrade:** supervisor ready timeout 75 s, drain timeout 45 s. Worker drain lets committed LLM SSE streams finish or emits clean `overloaded_error: server restarting` frames within `VERONICA_LLM_DRAIN_GRACE` (default and max 30 s; +2 s abort wait), then runs the 10 s MCP connection barrier, then closes the store with a 2 s checkpoint budget (44 s worst case < 45 s). `make test`/`make crap`/`make lint`/`make tidy` stay green; `-tags no_llm_v2` builds a schema-v1 binary only for the overlap e2e.
+
 ## Architecture and data flow
 
 ```text
@@ -95,8 +119,8 @@ them. Force-kill signals the worker process group (`-pid` SIGKILL, also stopping
 module children); graceful stops send SIGTERM to the worker PID. Workers serve
 through `UpstreamServer.ServeListenerWithConnState`; `Close` and `Shutdown` stop
 the stored `http.Server`. On `SIGUSR2` the supervisor spawns a replacement
-worker, waits ready (60 s timeout), sends `SIGTERM` to the old worker, waits for
-it to exit (15 s drain timeout, then group SIGKILL with a 5 s wait), logs
+worker, waits ready (75 s timeout), sends `SIGTERM` to the old worker, waits for
+it to exit (45 s drain timeout, then group SIGKILL with a 5 s wait), logs
 `[veronica] upgrade complete (worker pid N)`, and makes the new worker active.
 A failed replacement is killed and the old worker keeps serving. On
 `SIGINT`/`SIGTERM` the supervisor stops the active worker, releases the lock
@@ -111,10 +135,13 @@ socket open; pending accept-queue connections are served by the new worker with
 no RST/EOF), waits for the Serve loop to exit, closes legacy `/sse` sessions at
 drain start, then waits via `connTracker` until no accepted connection is
 `StateNew`/`StateActive` (up to 10 s `workerDrainTimeout`) before calling
-`http.Server.Shutdown`. This barrier avoids Go's `http.Server.Shutdown` dropping
-requests that are read on connections accepted just before shutdown started;
-accepted requests finish normally. `serve --stdio` bypasses the supervisor
-entirely.
+`http.Server.Shutdown`. When a unified LLM runtime is present, LLM SSE drain
+runs before the MCP barrier (30 s grace + 2 s abort wait), the store closes with
+a 2 s checkpoint budget after MCP shutdown, and the LLM runtime's shared worker
+lock makes only the final worker run `wal_checkpoint(TRUNCATE)`. This barrier
+avoids Go's `http.Server.Shutdown` dropping requests that are read on
+connections accepted just before shutdown started; accepted requests finish
+normally. `serve --stdio` bypasses the supervisor entirely.
 
 Layer import rules (enforced by `architecture_test.go` via `tools/goarch`):
 

@@ -9,6 +9,22 @@ builds:
     ldflags:
       - -s -w
       - -X main.Version={{.Version}}
+  - id: veronica-llm
+    main: ./cmd/veronica-llm
+    binary: veronica-llm
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X main.Version={{.Version}}
+  - id: veronica-mcp
+    main: ./cmd/veronica-mcp
+    binary: veronica-mcp
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X main.Version={{.Version}}
 
 archives:
   - id: default
@@ -32,6 +48,8 @@ homebrew_casks:
     description: "Autonomous local MCP gateway and dynamic tool pod"
     binaries:
       - veronica
+      - veronica-llm
+      - veronica-mcp
     # Homebrew 7 deprecates `postflight` emitted by `hooks.post.install`.
     # Emit `postflight_steps` via custom_block until
     # goreleaser/goreleaser#6873 ships `hooks.post.install_steps`.
